@@ -1,0 +1,25 @@
+"""Durable run state: what must survive a crash, a kill, or a rejected approval.
+
+The workspace on disk already holds the code. This file adds which checkpoints the pipeline has
+passed, so `factory resume` continues after the last one instead of starting over.
+"""
+
+import json
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from factory.intake import WorkItem
+
+
+@dataclass
+class RunState:
+    item: WorkItem
+    completed: list[str] = field(default_factory=list)  # checkpoints passed, in order
+
+    def save(self, path: Path) -> None:
+        path.write_text(json.dumps(asdict(self), indent=2))
+
+    @staticmethod
+    def load(path: Path) -> "RunState":
+        data = json.loads(path.read_text())
+        return RunState(WorkItem(**data["item"]), data["completed"])

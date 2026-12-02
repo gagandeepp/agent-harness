@@ -1,0 +1,110 @@
+"""The tools the agent gets. File tools act on the checkout; `run` goes through the sandbox."""
+
+import subprocess
+from collections.abc import Callable
+from pathlib import Path
+
+from factory.sandbox import Sandbox
+from factory.types import JsonObject, ToolSpec
+
+MAX_OUTPUT = 12_000
+
+
+class ToolError(Exception):
+    """An expected tool failure, reported back to the model as the tool result."""
+
+
+def truncate(text: str) -> str:
+    """Keep the head and a larger tail: test failures are summarised at the end of the output."""
+    if len(text) <= MAX_OUTPUT:
+        return text
+    return f"{text[:4000]}\n... [{len(text) - MAX_OUTPUT} characters omitted] ...\n{text[-8000:]}"
+
+
+def build_tools(root: Path, sandbox: Sandbox, notes: Path) -> list[ToolSpec]:
+    """`notes` is the run's shared notes file, written by the `remember` tool."""
+    root = root.resolve()
+
+    def resolve(path: str) -> Path:
+        target = (root / path).resolve()
+        if not target.is_relative_to(root):
+            raise ToolError(f"{path} is outside the repository")
+        if ".git" in target.relative_to(root).parts:
+            raise ToolError(".git is off limits")
+        return target
+
+    def read_file(path: str) -> str:
+        return truncate(resolve(path).read_text())
+
+    def write_file(path: str, content: str) -> str:
+        target = resolve(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
+        return f"wrote {path}"
+
+    def edit_file(path: str, old: str, new: str) -> str:
+        target = resolve(path)
+        text = target.read_text()
+        count = text.count(old)
+        if count != 1:
+            raise ToolError(f"`old` must match exactly once in {path}; it matches {count} times")
+        target.write_text(text.replace(old, new))
+        return f"edited {path}"
+
+    def list_files(path: str = ".") -> str:
+        resolve(path)
+        done = subprocess.run(
+            ["git", "ls-files", "-co", "--exclude-standard", "--", path],
+            cwd=root, capture_output=True, text=True, check=True,
+        )
+        return truncate(done.stdout) or "(no files)"
+
+    def search(pattern: str) -> str:
+        done = subprocess.run(
+            ["git", "grep", "-n", "-I", "--untracked", "-e", pattern],
+            cwd=root, capture_output=True, text=True,
+        )
+        if done.returncode > 1:
+            raise ToolError(done.stderr.strip())
+        return truncate(done.stdout) or "(no matches)"
+
+    def run(command: str) -> str:
+        code, output = sandbox.run(command)
+        return f"exit code {code}\n{truncate(output)}"
+
+    def remember(note: str) -> str:
+        with notes.open("a") as file:
+            file.write(f"- {note.strip()}\n")
+        return "noted"
+
+    def spec(fn: Callable[..., str], description: str, required: list[str], optional: tuple[str, ...] = ()) -> ToolSpec:
+        parameters: JsonObject = {
+            "type": "object",
+            "properties": {name: {"type": "string"} for name in (*required, *optional)},
+            "required": required,
+        }
+        return ToolSpec(fn.__name__, description, parameters, fn)
+
+    return [
+        spec(read_file, "Read a text file. Path is relative to the repository root.", ["path"]),
+        spec(write_file, "Create or overwrite a file with the given content.", ["path", "content"]),
+        spec(
+            edit_file,
+            "Replace one exact occurrence of `old` with `new` in a file.",
+            ["path", "old", "new"],
+        ),
+        spec(list_files, "List files under a path, respecting .gitignore.", [], ("path",)),
+        spec(search, "Search file contents with a regular expression (git grep).", ["pattern"]),
+        spec(
+            run,
+            "Run a shell command from the repository root, e.g. the test command. "
+            "There is no network access.",
+            ["command"],
+        ),
+        spec(
+            remember,
+            "Save one short fact for later stages and retries of this run, which start with no "
+            "memory of this conversation: where the bug is, a command that works, a dead end.",
+            ["note"],
+        ),
+    ]

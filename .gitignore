@@ -1,0 +1,21 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Packaging (setuptools writes egg-info under src/)
+*.egg-info/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+
+# Test cache
+.pytest_cache/
+
+# Factory run output: clones, events.jsonl, state.json, scorecard.json
+/runs/
+
+# Local secrets (the factory reads the environment, never this file)
+.env

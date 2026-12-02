@@ -1,0 +1,195 @@
+"""The harness internals: the loop's stop conditions, context compaction, notes, resume,
+verification layers, and the trace."""
+
+import pytest
+from conftest import (
+    APPROVE, BUG, BUGFIX_TURNS, DONE, FIX_TURNS, REPRODUCE_TURNS, ScriptedClient, call, events, run_factory, say,
+)
+
+from factory.context import CLEARED, Context, compact
+from factory.events import EventLog
+from factory.loop import Limits, run_agent
+from factory.state import RunState
+from factory.trace import render
+from factory.types import Message, ToolCall, ToolSpec
+from factory.workspace import git
+
+ECHO = ToolSpec(
+    "echo", "Echo text back",
+    {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+    lambda text: text,
+)
+
+
+def agent(client, tmp_path, limits=Limits()):
+    return run_agent(client, "system", "the task", [ECHO], EventLog(tmp_path / "events.jsonl"), "a", "m", limits)
+
+
+def long_context(turns: int) -> Context:
+    context = Context("the task")
+    for index in range(turns):
+        context.add_turn(Message("assistant", f"thought {index}", (ToolCall(f"c{index}", "run", {"command": f"cmd {index}"}),)))
+        context.add_observation(Message("tool", "x" * 1000 + f" output {index}", tool_call_id=f"c{index}"))
+    return context
+
+
+# --- the loop ---
+
+def test_loop_feeds_a_bad_call_back_as_an_observation_and_carries_on(tmp_path):
+    client = ScriptedClient([call("echo"), call("nope", text="x"), call("echo", text="hi"), say("finished")])
+
+    result = agent(client, tmp_path)
+
+    assert (result.answer, result.stop_reason, result.steps) == ("finished", "answered", 4)
+    observations = [messages[-1].text for messages in client.sent[1:]]
+    assert observations == ["error: missing required argument(s): text", "error: unknown tool nope", "hi"]
+
+
+@pytest.mark.parametrize("limits, stop_reason, steps", [
+    (Limits(max_steps=2), "step_limit", 2),
+    (Limits(max_tokens=25), "token_budget", 2),  # each scripted call costs 15 tokens
+])
+def test_loop_stops_at_its_step_and_token_limits(tmp_path, limits, stop_reason, steps):
+    client = ScriptedClient([call("echo", text=str(n)) for n in range(5)])
+
+    result = agent(client, tmp_path, limits)
+
+    assert (result.answer, result.stop_reason, result.steps) == ("", stop_reason, steps)
+
+
+def test_loop_warns_an_agent_that_repeats_itself_then_stops_it(tmp_path):
+    client = ScriptedClient([call("echo", text="same")] * 10)
+
+    result = agent(client, tmp_path)
+
+    assert (result.stop_reason, result.steps) == ("stuck", 5)
+    assert "Try a different approach" not in client.sent[2][-1].text
+    assert "Try a different approach" in client.sent[3][-1].text  # after the third identical step
+
+
+# --- context ---
+
+def test_compaction_does_nothing_under_budget_or_with_only_recent_turns():
+    assert compact(long_context(4), ScriptedClient([]), 500, budget=1000, keep_recent=1)[0] == "none"
+    assert compact(long_context(2), ScriptedClient([]), 5000, budget=1000, keep_recent=2)[0] == "none"
+
+
+def test_compaction_first_clears_old_tool_output_and_keeps_the_record_of_what_was_done():
+    context = long_context(4)
+
+    tier, summary_call = compact(context, ScriptedClient([]), 4000, budget=3000, keep_recent=1)
+
+    assert (tier, summary_call) == ("cleared", None)
+    task, *rest = context.messages()
+    assert task.text == "the task"
+    assert [m.text for m in rest if m.role == "tool"] == [CLEARED, CLEARED, CLEARED, "x" * 1000 + " output 3"]
+    assert [m.tool_call_id for m in rest if m.role == "tool"] == ["c0", "c1", "c2", "c3"]
+    assert [m.text for m in rest if m.role == "assistant"] == [f"thought {n}" for n in range(4)]
+
+
+def test_compaction_summarises_when_clearing_is_not_enough():
+    context = long_context(4)
+    client = ScriptedClient([say("Ran cmd 0 to 2; nothing found yet.")])
+
+    tier, summary_call = compact(context, client, 4000, budget=1000, keep_recent=1)
+
+    assert tier == "summarised" and summary_call.output_tokens == 5
+    work_log = client.sent[0][0].text
+    assert "cmd 0" in work_log and "output 2" in work_log and CLEARED not in work_log
+    task, assistant, observation = context.messages()
+    assert task.text.startswith("the task") and "Ran cmd 0 to 2" in task.text
+    assert (assistant.text, observation.text) == ("thought 3", "x" * 1000 + " output 3")
+
+
+def test_loop_compacts_a_long_run_and_the_agent_continues_from_its_summary(tmp_path):
+    client = ScriptedClient(
+        [call("echo", text="a"), call("echo", text="b"), say("summary one"), call("echo", text="c"),
+         say("summary two"), say("finished")],
+        input_tokens=1000,
+    )
+
+    result = agent(client, tmp_path, Limits(context_budget=500, keep_recent=1))
+
+    assert result.answer == "finished"
+    assert "summary two" in client.sent[-1][0].text
+    log = EventLog(tmp_path / "events.jsonl").read()
+    assert [e["tier"] for e in log if e["kind"] == "compaction"] == ["summarised", "summarised"]
+    assert [e["purpose"] for e in log if e["kind"] == "model"] == ["act", "act", "compaction", "act", "compaction", "act"]
+
+
+# --- state ---
+
+def test_notes_saved_in_one_stage_reach_the_next_stages_fresh_context(target_repo, tmp_path):
+    client = ScriptedClient([call("remember", note="the bug is in calc.add"), *BUGFIX_TURNS])
+
+    run_factory(target_repo, tmp_path, lambda root: BUG, client)
+
+    reproduce_task, fix_task = client.sent[0][0].text, client.sent[3][0].text
+    assert "the bug is in calc.add" not in reproduce_task
+    assert "the bug is in calc.add" in fix_task
+
+
+def test_resume_continues_after_the_last_passed_stage(target_repo, tmp_path):
+    outage = ScriptedClient([*REPRODUCE_TURNS, ConnectionError("model API unreachable")])
+    with pytest.raises(ConnectionError):
+        run_factory(target_repo, tmp_path, lambda root: BUG, outage)
+    assert RunState.load(tmp_path / "run" / "state.json").completed == ["baseline", "reproduce"]
+
+    client = ScriptedClient(FIX_TURNS)
+    run = run_factory(target_repo, tmp_path, None, client, resume=True)
+
+    assert [e["stage"] for e in events(run, "stage_skipped")] == ["reproduce"]
+    assert [agent_name for agent_name in dict.fromkeys(e["agent"] for e in events(run, "model")[2:])] == ["fix", "reviewer"]
+    assert "a + b" in git(run.root, "show", "HEAD:calc.py")
+    assert run.state.completed == ["baseline", "reproduce", "fix"]
+
+
+# --- verification ---
+
+def test_a_fix_that_guts_the_reproducing_test_is_undone_and_sent_back(target_repo, tmp_path):
+    client = ScriptedClient([
+        *REPRODUCE_TURNS,
+        call("write_file", path="test_bug.py", content="# nothing to see\n"), DONE,  # "fixes" it by deleting the test
+        *FIX_TURNS,
+    ])
+
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+
+    fix_gates = [e for e in events(run, "gate") if e["stage"] == "fix"]
+    assert [gate["passed"] for gate in fix_gates] == [False, True]
+    assert "The harness has restored them" in fix_gates[0]["detail"]
+    assert "test_sum" in git(run.root, "show", "HEAD:test_bug.py")
+    assert "a + b" in git(run.root, "show", "HEAD:calc.py")
+
+
+def test_a_reviewer_rejection_becomes_the_next_attempts_feedback(target_repo, tmp_path):
+    client = ScriptedClient([
+        *REPRODUCE_TURNS,
+        call("edit_file", path="calc.py", old="a - b", new="a + b"), DONE,
+        say("VERDICT: FAIL\ncalc.py:2 also rename the function"),
+        DONE,
+        APPROVE,
+    ])
+
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+
+    assert "a - b" in client.sent[4][0].text  # the reviewer was shown the diff
+    assert "also rename the function" in client.sent[5][0].text  # the second fix attempt was shown the review
+    assert [e["passed"] for e in events(run, "gate") if e["stage"] == "fix"] == [False, True]
+
+
+# --- observability ---
+
+def test_trace_shows_the_timeline_and_per_agent_totals(target_repo, tmp_path):
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, ScriptedClient([call("read_file", path="missing.py"), *BUGFIX_TURNS]))
+
+    trace = render(run.log.read())
+
+    assert "STAGE reproduce (attempt 1)" in trace
+    assert "read_file(path='missing.py') -> ERROR" in trace
+    assert "write_file(path='test_bug.py', content=" in trace
+    assert "GATE fix PASS" in trace
+    totals = {line.split()[0]: line.split() for line in trace.splitlines()[-3:]}
+    # agent, model, calls, input tokens, output tokens, tool calls, tool errors
+    assert totals["reproduce"][:7] == ["reproduce", "fake:default", "3", "30", "15", "2", "1"]
+    assert totals["reviewer"][2] == "1"

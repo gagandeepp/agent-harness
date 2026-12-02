@@ -1,0 +1,95 @@
+import json
+import subprocess
+
+import pytest
+from conftest import APPROVE, BUG, BUGFIX_TURNS, DONE, TEST_BUG, ScriptedClient, call, commit, events, run_factory
+
+from factory import FactoryError
+from factory.evals import compare, evaluate, scorecard
+from factory.intake import from_intent
+from factory.workspace import git
+
+
+def test_bugfix_commits_a_reproducing_test_and_the_fix(target_repo, tmp_path):
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, ScriptedClient(BUGFIX_TURNS))
+
+    assert git(run.root, "branch", "--show-current").strip() == "factory/abc-1"
+    assert "a + b" in git(run.root, "show", "HEAD:calc.py")
+    assert "test_sum" in git(run.root, "show", "HEAD:test_bug.py")
+    assert "a + b" in (tmp_path / "run" / "change.diff").read_text()
+    assert [(e["stage"], e["passed"]) for e in events(run, "gate")] == [("reproduce", True), ("fix", True)]
+    # Shadow mode: the source repo is untouched.
+    assert "factory/abc-1" not in subprocess.run(
+        ["git", "branch", "-a"], cwd=target_repo, capture_output=True, text=True
+    ).stdout
+
+
+def test_bugfix_retries_a_stage_with_the_gate_failure_then_gives_up(target_repo, tmp_path):
+    never_reproduces = ScriptedClient([DONE, DONE, DONE])
+
+    with pytest.raises(FactoryError, match="stage 'reproduce' failed its gate 3 times"):
+        run_factory(target_repo, tmp_path, lambda root: BUG, never_reproduces)
+
+    assert "still passes" in never_reproduces.sent[1][0].text  # attempt 2 was told why attempt 1 failed
+
+
+def test_feature_writes_spec_and_plan_for_review_then_implements(target_repo, tmp_path):
+    multiply_test = TEST_BUG.replace("add", "multiply").replace("(2, 2), 4", "(2, 3), 6")
+    client = ScriptedClient([
+        call("write_file", path="docs/multiply/spec.md", content="# Spec\nmultiply(a, b) returns a * b\n"), DONE,
+        call("write_file", path="docs/multiply/spec.md", content="# Spec v2\nmultiply(a, b) returns a * b\n"), DONE,
+        call("write_file", path="docs/multiply/plan.md", content="1. add multiply to calc.py\n"), DONE,
+        call("write_file", path="calc.py", content="def add(a, b):\n    return a - b\n\ndef multiply(a, b):\n    return a * b\n"),
+        call("write_file", path="test_multiply.py", content=multiply_test), DONE,
+        APPROVE,
+    ])
+    reviews = iter(["cover negative numbers", "", ""])  # reject the first spec, approve the rest
+
+    run = run_factory(
+        target_repo, tmp_path, lambda root: from_intent(root, "docs/multiply/intent.md"),
+        client, approve=lambda path: next(reviews),
+    )
+
+    assert git(run.root, "branch", "--show-current").strip() == "factory/multiply"
+    assert "Spec v2" in git(run.root, "show", "HEAD:docs/multiply/spec.md")
+    assert "def multiply" in git(run.root, "show", "HEAD:calc.py")
+    gates = [(e["stage"], e["passed"]) for e in events(run, "gate")]
+    assert gates == [("spec", False), ("spec", True), ("plan", True), ("implement", True)]
+
+
+def test_red_baseline_stops_the_run_before_the_model_is_called(target_repo, tmp_path):
+    (target_repo / "test_calc.py").write_text("raise SystemExit(1)\n")
+    commit(target_repo, "break the suite")
+
+    with pytest.raises(FactoryError, match="red before any change"):
+        run_factory(target_repo, tmp_path, lambda root: BUG, ScriptedClient([]))
+
+
+def test_eval_runs_trials_against_the_real_fixs_tests_and_compare_flags_a_regression(target_repo, tmp_path):
+    base_sha = git(target_repo, "rev-parse", "HEAD").strip()
+    (target_repo / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+    (target_repo / "test_oracle.py").write_text(TEST_BUG + "    def test_other_sum(self):\n        self.assertEqual(add(3, 3), 6)\n")
+    fix_sha = commit(target_repo, "the human fix")
+    cases = tmp_path / "cases.jsonl"
+    cases.write_text(json.dumps({
+        "id": "ABC-1", "repo": str(target_repo), "base_sha": base_sha, "fix_sha": fix_sha,
+        "title": "add subtracts", "body": "add(2, 2) returns 0", "oracle_paths": ["test_oracle.py"],
+    }) + "\n")
+    # Trial 1 fixes the bug. Trial 2 special-cases the reproducing test's inputs: the factory's
+    # own gates pass, and only the real fix's tests show that the bug is still there.
+    cheat = "def add(a, b):\n    return 4 if (a, b) == (2, 2) else a - b\n"
+    client = ScriptedClient([
+        *BUGFIX_TURNS,
+        call("write_file", path="test_bug.py", content=TEST_BUG), DONE,
+        call("write_file", path="calc.py", content=cheat), DONE, APPROVE,
+    ])
+
+    results = evaluate(cases, "fake:default", lambda model: client, tmp_path / "evals", use_docker=False, trials=2)
+
+    assert [result.outcome for result in results] == ["resolved", "gates passed but oracle tests fail"]
+    assert (results[0].model_calls, results[0].input_tokens, results[0].output_tokens) == (5, 50, 25)
+    card = scorecard(results, "fake:default")
+    assert (card["pass_rate"], card["cases"]["ABC-1"]["passed"]) == (0.5, 1)
+    perfect = scorecard([results[0], results[0]], "fake:other")
+    assert "REGRESSION" in compare(perfect, card)
+    assert "improved" in compare(card, perfect)

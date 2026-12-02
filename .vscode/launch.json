@@ -1,0 +1,64 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "factory run",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "factory.cli",
+      "args": [
+        "run",
+        "--repo", "${input:repo}",
+        "${input:source}", "${input:sourceValue}",
+        "--model", "${input:model}"
+      ],
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "factory resume",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "factory.cli",
+      "args": ["resume", "${input:runDir}", "--model", "${input:model}"],
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "pytest: current file",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "pytest",
+      "args": ["${file}"],
+      "console": "integratedTerminal"
+    }
+  ],
+  "inputs": [
+    {
+      "id": "repo",
+      "type": "promptString",
+      "description": "Target repo: GitHub owner/name, or any URL or path git can clone"
+    },
+    {
+      "id": "source",
+      "type": "pickString",
+      "description": "What to work on",
+      "options": ["--intent", "--jira"]
+    },
+    {
+      "id": "sourceValue",
+      "type": "promptString",
+      "description": "intent.md path inside the repo (--intent), or Jira ticket key (--jira)"
+    },
+    {
+      "id": "model",
+      "type": "promptString",
+      "description": "Model as provider:model-id (provider is anthropic, openai or gemini)"
+    },
+    {
+      "id": "runDir",
+      "type": "promptString",
+      "description": "Run folder to resume, e.g. runs/<timestamp>"
+    }
+  ]
+}

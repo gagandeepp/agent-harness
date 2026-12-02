@@ -1,0 +1,157 @@
+import json
+import sys
+from pathlib import Path
+
+import pytest
+from conftest import BUG, BUGFIX_TURNS, DONE, ScriptedClient, call, commit, events, run_factory
+
+from factory import FactoryError
+from factory.definitions import McpServerDef, load_definitions
+from factory.mcp import McpServer
+from factory.tools import ToolError
+from factory.types import Message
+
+FAKE_SERVER = str(Path(__file__).parent / "fake_mcp_server.py")
+EDITING_TOOLS = "read_file, list_files, search, write_file, edit_file, run"
+
+
+def write_agent(config_dir: Path, name: str, frontmatter: str, body: str = "Do the stage.") -> None:
+    (config_dir / "agents").mkdir(parents=True, exist_ok=True)
+    (config_dir / "agents" / f"{name}.md").write_text(f"---\n{frontmatter}\n---\n{body}\n")
+
+
+def write_skill(skills_dir: Path, name: str, description: str, body: str) -> None:
+    (skills_dir / name).mkdir(parents=True)
+    (skills_dir / name / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {description}\n---\n{body}\n")
+
+
+
+def test_config_folder_replaces_and_adds_agents_and_reads_folded_frontmatter(tmp_path):
+    config = tmp_path / "config"
+    write_agent(config, "fix", "description: >\n  Custom fix\n  agent\ntools: [read_file, \"mcp__jira__*\"]\nmodel: openai:small", "My fix prompt.")
+    write_agent(config, "reviewer", "description: Reviews diffs\ntools: read_file")
+
+    agents = load_definitions(config, tmp_path).agents
+
+    assert agents["fix"].description == "Custom fix agent"
+    assert agents["fix"].tools == ("read_file", "mcp__jira__*")
+    assert (agents["fix"].model, agents["fix"].prompt) == ("openai:small", "My fix prompt.")
+    assert agents["reviewer"].tools == ("read_file",)
+    assert agents["reproduce"].subagents == ("explorer",)  # built-ins not overridden are kept
+
+
+@pytest.mark.parametrize("frontmatter, message", [
+    ("description: d\ntool: read_file", "unknown: \\['tool'\\]"),
+    ("tools: read_file", "needs a description"),
+])
+def test_agent_file_with_a_misspelt_or_missing_field_is_rejected(tmp_path, frontmatter, message):
+    write_agent(tmp_path / "config", "fix", frontmatter)
+
+    with pytest.raises(FactoryError, match=message):
+        load_definitions(tmp_path / "config", tmp_path)
+
+
+def test_agent_sees_only_the_tools_its_definition_lists(target_repo, tmp_path):
+    config = tmp_path / "config"
+    write_agent(config, "reproduce", "description: d\ntools: read_file, write_file")
+    client = ScriptedClient(BUGFIX_TURNS)
+
+    run_factory(target_repo, tmp_path, lambda root: BUG, client, config_dir=config)
+
+    reproduce_tools, fix_tools = client.seen[0][1], client.seen[2][1]
+    assert reproduce_tools == ["read_file", "write_file"]
+    assert {"edit_file", "run", "delegate"} <= set(fix_tools)
+
+
+def test_a_tool_name_that_does_not_exist_fails_before_any_model_call(target_repo, tmp_path):
+    config = tmp_path / "config"
+    write_agent(config, "fix", "description: d\ntools: read_fil")
+    client = ScriptedClient([])
+
+    with pytest.raises(FactoryError, match="agent 'fix' lists tool 'read_fil', which does not exist"):
+        run_factory(target_repo, tmp_path, lambda root: BUG, client, config_dir=config)
+    assert client.seen == []
+
+
+def test_skills_from_the_repo_and_the_config_folder_are_listed_and_loadable(target_repo, tmp_path):
+    write_skill(target_repo / ".factory" / "skills", "house-style", "Naming rules for this repo", "Use snake_case.")
+    (target_repo / ".factory" / "skills" / "house-style" / "examples.md").write_text("good_name = 1\n")
+    commit(target_repo, "add a repo skill")
+    config = tmp_path / "config"
+    write_skill(config / "skills", "anti-slop", "Keep changes minimal", "No drive-by refactors.")
+    client = ScriptedClient([
+        call("skill", name="house-style"),
+        call("skill", name="house-style", file="examples.md"),
+        call("skill", name="house-style", file="../../../calc.py"),
+        *BUGFIX_TURNS,
+    ])
+
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, client, config_dir=config)
+
+    system = client.seen[0][0]
+    assert "- house-style: Naming rules for this repo" in system
+    assert "- anti-slop: Keep changes minimal" in system
+    results = [event["result"] for event in events(run, "tool") if event["name"] == "skill"]
+    assert "Use snake_case." in results[0]
+    assert results[1] == "good_name = 1\n"
+    assert results[2] == "error: ../../../calc.py is outside the skill"
+
+
+def test_delegate_runs_a_subagent_with_its_own_tools_and_model_and_returns_its_answer(target_repo, tmp_path):
+    config = tmp_path / "config"
+    write_agent(config, "explorer", "description: Finds code\ntools: read_file, search\nmodel: fake:small", "You find code.")
+    main = ScriptedClient([call("delegate", agent="explorer", task="Where is add defined?"), *BUGFIX_TURNS])
+    small = ScriptedClient([call("delegate", agent="explorer", task="recurse"), Message("assistant", "calc.py line 1")])
+    clients = {"fake:default": main, "fake:small": small}
+
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, None, config_dir=config, client_for=clients.__getitem__)
+
+    system, tools = small.seen[0]
+    assert "You find code." in system
+    assert tools == ["read_file", "search"]  # no delegate: a subagent cannot delegate further
+    delegations = [event["result"] for event in events(run, "tool") if event["name"] == "delegate"]
+    assert delegations == ["error: unknown tool delegate", "calc.py line 1"]
+    assert {(e["agent"], e["model"]) for e in events(run, "model")} == {
+        ("reproduce", "fake:default"), ("explorer", "fake:small"), ("fix", "fake:default"), ("reviewer", "fake:default"),
+    }
+
+
+def test_mcp_tools_reach_only_the_agents_that_list_them(target_repo, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_SERVER", FAKE_SERVER)
+    config = tmp_path / "config"
+    config.mkdir()
+    (config / "mcp.json").write_text(json.dumps(
+        {"mcpServers": {"fake": {"command": sys.executable, "args": ["${FAKE_SERVER}"]}}}
+    ))
+    write_agent(config, "reproduce", f'description: d\ntools: {EDITING_TOOLS}, "mcp__fake__*"')
+    client = ScriptedClient([call("mcp__fake__echo", text="hi"), *BUGFIX_TURNS])
+
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, client, config_dir=config)
+
+    assert "mcp__fake__echo" in client.seen[0][1]
+    assert "mcp__fake__echo" not in client.seen[3][1]  # the fix agent did not list it
+    assert events(run, "tool")[0]["result"] == "echo: hi"
+
+
+def test_mcp_tool_error_is_reported_to_the_model_and_a_missing_server_stops_the_run(tmp_path):
+    server = McpServer(McpServerDef("fake", (sys.executable, FAKE_SERVER), {}), tmp_path / "fake.log")
+    [echo] = server.tools()
+    try:
+        assert echo.parameters["required"] == ["text"]
+        with pytest.raises(ToolError, match="text is required"):
+            echo.run(wrong="argument")
+    finally:
+        server.close()
+
+    with pytest.raises(FactoryError, match="MCP server 'gone' could not start"):
+        McpServer(McpServerDef("gone", ("no-such-mcp-binary",), {}), tmp_path / "gone.log")
+
+
+def test_mcp_config_with_an_unset_variable_or_a_remote_url_is_rejected(tmp_path):
+    (tmp_path / "mcp.json").write_text(json.dumps({"mcpServers": {"a": {"command": "x", "env": {"T": "${UNSET_TOKEN_VAR}"}}}}))
+    with pytest.raises(FactoryError, match="UNSET_TOKEN_VAR"):
+        load_definitions(tmp_path, tmp_path)
+
+    (tmp_path / "mcp.json").write_text(json.dumps({"mcpServers": {"a": {"url": "https://example.com/mcp"}}}))
+    with pytest.raises(FactoryError, match="Only stdio servers are supported"):
+        load_definitions(tmp_path, tmp_path)

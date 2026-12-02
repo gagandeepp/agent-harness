@@ -1,0 +1,50 @@
+"""Turns a Jira ticket or an intent.md into the one shape the pipelines understand."""
+
+import base64
+import json
+import os
+import re
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from factory import FactoryError
+
+
+@dataclass(frozen=True)
+class WorkItem:
+    kind: Literal["bugfix", "feature"]
+    ref: str  # Jira key, or a slug of the intent title; names the branch
+    title: str
+    body: str
+    intent_path: str = ""  # repo-relative; set for features
+
+
+def slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:60]
+
+
+def from_jira(key: str) -> WorkItem:
+    """Fetch a ticket with JIRA_BASE_URL, JIRA_EMAIL and JIRA_API_TOKEN from the environment."""
+    base = os.environ["JIRA_BASE_URL"].rstrip("/")
+    credentials = f"{os.environ['JIRA_EMAIL']}:{os.environ['JIRA_API_TOKEN']}"
+    # API v2 returns the description as plain text; v3 returns Atlassian Document Format.
+    request = urllib.request.Request(
+        f"{base}/rest/api/2/issue/{key}?fields=summary,description",
+        headers={"authorization": "Basic " + base64.b64encode(credentials.encode()).decode()},
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        fields = json.load(response)["fields"]
+    return WorkItem("bugfix", key, f"{key}: {fields['summary']}", fields["description"] or "")
+
+
+def from_intent(root: Path, path: str) -> WorkItem:
+    """Read an intent file that is committed in the target repo."""
+    file = root / path
+    if not file.is_file():
+        raise FactoryError(f"{path} does not exist in the repository")
+    body = file.read_text()
+    heading = re.search(r"^#\s+(.+)$", body, re.MULTILINE)
+    title = heading.group(1).strip() if heading else Path(path).stem
+    return WorkItem("feature", slug(title), title, body, intent_path=path)
