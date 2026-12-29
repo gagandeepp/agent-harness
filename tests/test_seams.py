@@ -4,12 +4,12 @@ import pytest
 
 from google.genai import types as genai_types
 
-from factory import FactoryError
-from factory.adapters import anthropic, gemini, openai_compat
-from factory.model import make_client
-from factory.sandbox import DockerSandbox, LocalSandbox
-from factory.tools import ToolError, build_tools
-from factory.types import Message, ToolCall
+from agent_harness import HarnessError
+from agent_harness.adapters import anthropic, gemini, openai_compat
+from agent_harness.model import make_client
+from agent_harness.sandbox import DockerSandbox, LocalSandbox
+from agent_harness.tools import ToolError, build_tools
+from agent_harness.types import Message, ToolCall
 
 CONVERSATION = [
     Message("user", "fix it"),
@@ -110,7 +110,7 @@ def test_gemini_response_keeps_the_thought_signature_for_replay():
 
 
 def test_gemini_response_without_content_fails_loudly():
-    with pytest.raises(FactoryError, match="no content"):
+    with pytest.raises(HarnessError, match="no content"):
         gemini.parse_response(genai_types.GenerateContentResponse(candidates=[]))
 
 
@@ -126,11 +126,13 @@ def test_make_client_builds_each_provider_from_its_key(monkeypatch, spec, key):
 
 
 def test_make_client_names_the_providers_it_knows():
-    with pytest.raises(FactoryError, match="gemini"):
+    with pytest.raises(HarnessError, match="gemini"):
         make_client("nope:m")
 
 
-@pytest.mark.parametrize("path", ["../outside.txt", "/etc/passwd", ".git/hooks/pre-commit", "sub/../.git/config"])
+@pytest.mark.parametrize("path", [
+    "../outside.txt", "/etc/passwd", ".git/hooks/pre-commit", "sub/../.git/config", ".GIT/hooks/pre-commit",
+])
 def test_file_tools_refuse_paths_outside_the_checkout_and_inside_dot_git(tmp_path, path):
     (tmp_path / "repo" / ".git" / "hooks").mkdir(parents=True)
     root = tmp_path / "repo"
@@ -138,6 +140,17 @@ def test_file_tools_refuse_paths_outside_the_checkout_and_inside_dot_git(tmp_pat
 
     with pytest.raises(ToolError):
         write_file.run(path=path, content="x")
+
+
+def test_file_tools_refuse_the_git_folder_under_another_name(tmp_path):
+    # A link stands in for the short name a Windows disk gives .git: GIT~1 is the same folder.
+    root = tmp_path / "repo"
+    (root / "GIT~1").mkdir(parents=True)
+    (root / ".git").symlink_to("GIT~1")
+    write_file = next(t for t in build_tools(root, LocalSandbox(root), tmp_path / "notes.md") if t.name == "write_file")
+
+    with pytest.raises(ToolError, match="off limits"):
+        write_file.run(path="GIT~1/hooks/pre-commit", content="x")
 
 
 @pytest.mark.parametrize("tool, args", [

@@ -1,4 +1,4 @@
-# software-factory
+# agent-harness
 
 A model-agnostic agent harness. It clones a GitHub repo, takes a Jira bug ticket or an `intent.md`
 from that repo, and works it through a gated pipeline to a tested branch or a draft PR.
@@ -12,21 +12,21 @@ are the three vendor SDKs the model adapters use: `anthropic`, `openai` and `goo
 pip install -e ".[dev]"
 
 # A Jira bug ticket (needs JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN)
-factory run --repo owner/name --jira ABC-123 --model anthropic:<model-id>
+agent-harness run --repo owner/name --jira ABC-123 --model anthropic:<model-id>
 
 # A feature, from an intent file committed in the target repo
-factory run --repo owner/name --intent docs/kudos/intent.md --model openai:<model-id>
+agent-harness run --repo owner/name --intent docs/kudos/intent.md --model openai:<model-id>
 
 # See what a run did, step by step, and what it cost
-factory trace runs/<timestamp>
+agent-harness trace runs/<timestamp>
 
 # Continue a run that crashed or was stopped, after its last passed stage. On a finished run this
 # only delivers again: after a failed push, or to take a shadow run further with --mode draft-pr
-factory resume runs/<timestamp> --model openai:<model-id>
+agent-harness resume runs/<timestamp> --model openai:<model-id>
 
 # Score a model on past tickets, then compare two scorecards
-factory eval cases.jsonl --model openai:<model-id> --trials 3
-factory compare runs/<a>/scorecard.json runs/<b>/scorecard.json
+agent-harness eval cases.jsonl --model openai:<model-id> --trials 3
+agent-harness compare runs/<a>/scorecard.json runs/<b>/scorecard.json
 ```
 
 Each run writes `runs/<timestamp>/`: the clone (`workspace/`), every event (`events.jsonl`),
@@ -47,21 +47,21 @@ with the test that demonstrates it.
 | `anthropic` | Anthropic Messages API | `ANTHROPIC_API_KEY` |
 | `gemini` | Gemini API | `GEMINI_API_KEY` |
 
-Each adapter calls its vendor's official SDK. Set the key in the shell that runs `factory`;
+Each adapter calls its vendor's official SDK. Set the key in the shell that runs `agent-harness`;
 no `.env` file is read.
 
-To add a provider, write one file in `src/factory/adapters/` that translates `factory.types`
+To add a provider, write one file in `src/agent_harness/adapters/` that translates `agent_harness.types`
 to and from its SDK, and add it to `make_client`. Nothing else knows which vendor is in use.
 
 ## Configuring agents, tools, skills, subagents and MCP
 
 ```sh
-factory init my-factory          # copies the built-in agents into a folder you can edit
-factory run ... --config my-factory
+agent-harness init my-harness    # copies the built-in agents into a folder you can edit
+agent-harness run ... --config my-harness
 ```
 
 ```
-my-factory/
+my-harness/
   system.md            rules every agent gets
   agents/<name>.md     one file per agent
   skills/<name>/SKILL.md
@@ -113,7 +113,7 @@ the name and description up front and load the body with the `skill` tool when t
 for it, so a long skill costs nothing until it is used. Other files in the folder can be loaded
 the same way.
 
-Skills are read from two places: `skills/` in your config folder, and `.factory/skills/` in the
+Skills are read from two places: `skills/` in your config folder, and `.agent-harness/skills/` in the
 target repo, which is where a repo's own conventions belong. Yours win a name clash.
 
 ### Subagents
@@ -156,7 +156,7 @@ Two things to know:
 
 ## The target repo
 
-The factory reads `.factory.toml` from the target repo's root:
+The harness reads `.agent-harness.toml` from the target repo's root:
 
 ```toml
 [commands]
@@ -169,7 +169,7 @@ image = "mcr.microsoft.com/dotnet/sdk:8.0"
 ```
 
 Without that file it guesses from the stack (Python, Node, .NET, Go, Rust, Maven). The guesses
-are in `repo_config.py`; a `.factory.toml` is more reliable.
+are in `repo_config.py`; a `.agent-harness.toml` is more reliable.
 
 Git and GitHub access use whatever `git` and `gh` are already signed in with on this machine.
 
@@ -182,7 +182,7 @@ Git and GitHub access use whatever `git` and `gh` are already signed in with on 
 
 Both start by checking that test and lint pass on the untouched repo. A stage that fails its
 gate is retried in a fresh context with the failure output, three times at most. Every passed
-stage is a checkpoint for `factory resume`.
+stage is a checkpoint for `agent-harness resume`.
 
 Each agent run is bounded: 40 steps, a token budget, a stop when it repeats itself, and
 compaction when its conversation outgrows the context budget. The limits are in `loop.Limits`.
@@ -192,7 +192,7 @@ compaction when its conversation outgrows the context budget. The limits are in 
 | `--mode` | What leaves this machine |
 |---|---|
 | `shadow` (default) | Nothing from the harness. Local branch and `change.diff` only |
-| `branch` | Pushes `factory/<ref>` |
+| `branch` | Pushes `agent-harness/<ref>` |
 | `draft-pr` | Pushes and opens a draft PR with `gh` |
 
 ## Sandbox
@@ -211,16 +211,16 @@ Each line of the cases file is one past ticket whose fix is already merged:
  "title": "...", "body": "...", "oracle_paths": ["tests/test_thing.py"]}
 ```
 
-The factory works from `base_sha` without seeing the fix. Its result is then scored by running
+The harness works from `base_sha` without seeing the fix. Its result is then scored by running
 the tests the real fix added (`oracle_paths`). `--trials N` runs each case N times, because
 agents are not deterministic. The run writes `scorecard.json` with the pass rate, tokens, model
-calls and time per case, and how each trial ended. `factory compare` sets two scorecards side by
+calls and time per case, and how each trial ended. `agent-harness compare` sets two scorecards side by
 side and marks regressions, so the same cases compare models and agent configurations alike.
 
 ## Layout
 
 ```
-src/factory/
+src/agent_harness/
   types.py        vendor-neutral messages, tool calls, tool specs
   model.py        ModelClient protocol and make_client
   adapters/       one file per provider
@@ -236,7 +236,7 @@ src/factory/
   trace.py        timeline and cost table from events.jsonl
   sandbox.py      Docker and local command execution
   workspace.py    clone, branch, commit, push, draft PR
-  repo_config.py  .factory.toml and stack detection
+  repo_config.py  .agent-harness.toml and stack detection
   intake.py       Jira ticket or intent.md to a WorkItem
   evals.py        replay past tickets, scorecards, comparison
   defaults/       built-in agents and system.md

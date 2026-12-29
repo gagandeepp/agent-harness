@@ -7,23 +7,23 @@ from datetime import datetime
 from functools import cache
 from pathlib import Path
 
-from factory import FactoryError
-from factory.definitions import DEFAULTS
-from factory.evals import compare, evaluate, scorecard
-from factory.events import EventLog
-from factory.intake import from_intent, from_jira
-from factory.model import make_client
-from factory.pipelines import PIPELINES
-from factory.runtime import create_run, open_run
-from factory.trace import render
-from factory.workspace import deliver
+from agent_harness import HarnessError
+from agent_harness.definitions import DEFAULTS
+from agent_harness.evals import compare, evaluate, scorecard
+from agent_harness.events import EventLog
+from agent_harness.intake import from_intent, from_jira
+from agent_harness.model import make_client
+from agent_harness.pipelines import PIPELINES
+from agent_harness.runtime import create_run, open_run
+from agent_harness.trace import render
+from agent_harness.workspace import deliver
 
 MODES = ["shadow", "branch", "draft-pr"]
-MODE_HELP = "how far the factory may go: local only, push a branch, or open a draft PR"
+MODE_HELP = "how far the harness may go: local only, push a branch, or open a draft PR"
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(prog="factory")
+    parser = argparse.ArgumentParser(prog="agent-harness")
     commands = parser.add_subparsers(dest="command", required=True)
 
     init = commands.add_parser("init", help="copy the built-in agents into a config folder you can edit")
@@ -67,7 +67,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.command == "init":
         if args.dir.exists():
-            sys.exit(f"factory: {args.dir} already exists")
+            sys.exit(f"agent-harness: {args.dir} already exists")
         shutil.copytree(DEFAULTS, args.dir)
         (args.dir / "skills").mkdir()
         print(f"wrote {args.dir}; pass it with --config {args.dir}")
@@ -108,17 +108,17 @@ def main() -> None:
         ) as run:
             PIPELINES[run.item.kind](run)
             print(deliver(run.root, run.item, args.mode, run_dir, run.state.base))
-    except FactoryError as error:
-        sys.exit(f"factory: {error}{_next_steps(run_dir, args)}")
+    except HarnessError as error:
+        sys.exit(f"agent-harness: {error}{_next_steps(run_dir, args)}")
 
 
 def _next_steps(run_dir: Path, args: argparse.Namespace) -> str:
     """The commands that apply to a stopped run, given how far it got."""
     steps = ""
     if (run_dir / "events.jsonl").is_file():
-        steps += f"\ninspect: {shlex.join(['factory', 'trace', str(run_dir)])}"
+        steps += f"\ninspect: {shlex.join(['agent-harness', 'trace', str(run_dir)])}"
     if (run_dir / "state.json").is_file():
-        resume = ["factory", "resume", str(run_dir), "--model", args.model, "--mode", args.mode]
+        resume = ["agent-harness", "resume", str(run_dir), "--model", args.model, "--mode", args.mode]
         resume += ["--config", str(args.config)] if args.config else []
         resume += ["--no-sandbox"] if args.no_sandbox else []
         resume += ["--auto-approve"] if args.auto_approve else []

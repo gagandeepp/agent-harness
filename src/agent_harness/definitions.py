@@ -2,7 +2,7 @@
 
 Built-in agents ship in `defaults/`. A config folder (`--config DIR`) can replace any of them by
 file name and add agents, skills, a `system.md`, and an `mcp.json`. The target repo can add skills
-under `.factory/skills/`, and nothing else: agents and MCP servers decide what runs on this
+under `.agent-harness/skills/`, and nothing else: agents and MCP servers decide what runs on this
 machine, so they stay with the operator.
 """
 
@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from factory import FactoryError
+from agent_harness import HarnessError
 
 DEFAULTS = Path(__file__).parent / "defaults"
 AGENT_FIELDS = {"name", "description", "tools", "skills", "subagents", "model"}
@@ -53,7 +53,7 @@ class Definitions:
 
 def load_definitions(config_dir: Path | None, repo_root: Path) -> Definitions:
     if config_dir and not config_dir.is_dir():
-        raise FactoryError(f"config folder {config_dir} does not exist; create one with `factory init`")
+        raise HarnessError(f"config folder {config_dir} does not exist; create one with `agent-harness init`")
     layers = [DEFAULTS, config_dir] if config_dir else [DEFAULTS]
 
     agents = {}
@@ -63,14 +63,14 @@ def load_definitions(config_dir: Path | None, repo_root: Path) -> Definitions:
 
     skills = {}
     # The operator's folder is read last so its skills win a name clash with the repo's.
-    for folder in [repo_root / ".factory" / "skills"] + [layer / "skills" for layer in layers[1:]]:
+    for folder in [repo_root / ".agent-harness" / "skills"] + [layer / "skills" for layer in layers[1:]]:
         for file in sorted(folder.glob("*/SKILL.md")):
             fields, _ = _frontmatter(file)
             if "description" not in fields:
-                raise FactoryError(f"{file}: frontmatter needs a description")
+                raise HarnessError(f"{file}: frontmatter needs a description")
             resolved = file.parent.resolve()
             if folder.is_relative_to(repo_root) and not resolved.is_relative_to(repo_root.resolve()):
-                raise FactoryError(f"{file.parent} is a link that leads outside the repository")
+                raise HarnessError(f"{file.parent} is a link that leads outside the repository")
             skills[file.parent.name] = Skill(file.parent.name, fields["description"], resolved)
 
     system = next(layer / "system.md" for layer in reversed(layers) if (layer / "system.md").is_file())
@@ -87,7 +87,7 @@ def _load_agent(file: Path) -> AgentDef:
     fields, body = _frontmatter(file)
     unknown = fields.keys() - AGENT_FIELDS
     if unknown or "description" not in fields:
-        raise FactoryError(
+        raise HarnessError(
             f"{file}: frontmatter needs a description and allows only {sorted(AGENT_FIELDS)}; "
             f"unknown: {sorted(unknown)}"
         )
@@ -107,7 +107,7 @@ def _frontmatter(file: Path) -> tuple[dict[str, str], str]:
     text = file.read_text().replace("\r\n", "\n")
     header, separator, body = text.removeprefix("---\n").partition("\n---\n")
     if not text.startswith("---\n") or not separator:
-        raise FactoryError(f"{file}: expected a frontmatter block between two --- lines")
+        raise HarnessError(f"{file}: expected a frontmatter block between two --- lines")
     fields: dict[str, str] = {}
     key = ""
     for line in header.splitlines():
@@ -118,7 +118,7 @@ def _frontmatter(file: Path) -> tuple[dict[str, str], str]:
             continue
         key, colon, value = line.partition(":")
         if not colon:
-            raise FactoryError(f"{file}: cannot read frontmatter line {line!r}")
+            raise HarnessError(f"{file}: cannot read frontmatter line {line!r}")
         key = key.strip()
         value = value.strip()
         # A YAML block marker means the value is on the indented lines that follow.
@@ -138,12 +138,12 @@ def _load_mcp(file: Path) -> list[McpServerDef]:
         try:
             return re.sub(r"\$\{(\w+)\}", lambda match: os.environ[match.group(1)], value)
         except KeyError as error:
-            raise FactoryError(f"{file}: environment variable {error} is not set") from error
+            raise HarnessError(f"{file}: environment variable {error} is not set") from error
 
     servers = []
     for name, entry in json.loads(file.read_text())["mcpServers"].items():
         if "command" not in entry:
-            raise FactoryError(
+            raise HarnessError(
                 f"{file}: server '{name}' has no command. Only stdio servers are supported; "
                 "reach a remote server through a stdio bridge."
             )

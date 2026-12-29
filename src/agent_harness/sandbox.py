@@ -5,7 +5,7 @@ from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 
-from factory import FactoryError
+from agent_harness import HarnessError
 
 COMMAND_TIMEOUT = 900  # seconds
 TIMED_OUT = 124  # the exit code of a command that ran out of time, as `timeout` reports it
@@ -102,12 +102,12 @@ def _docker(*args: str) -> str:
     try:
         done = subprocess.run(["docker", *args], capture_output=True, text=True)
     except FileNotFoundError:
-        raise FactoryError("docker is not installed; install it, or pass --no-sandbox") from None
+        raise HarnessError("docker is not installed; install it, or pass --no-sandbox") from None
     if done.returncode:
-        raise FactoryError(f"docker {args[0]} failed:\n{done.stderr.strip()}")
+        raise HarnessError(f"docker {args[0]} failed:\n{done.stderr.strip()}")
     return done.stdout
 
 
 def _check_setup(command: str, code: int, output: str) -> None:
     if code:
-        raise FactoryError(f"setup command `{command}` exited {code}:\n{output[-4000:]}")
+        raise HarnessError(f"setup command `{command}` exited {code}:\n{output[-4000:]}")

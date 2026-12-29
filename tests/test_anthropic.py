@@ -6,9 +6,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from factory import FactoryError
-from factory.adapters.anthropic import AnthropicClient
-from factory.types import Message, ToolSpec
+from agent_harness import HarnessError
+from agent_harness.adapters.anthropic import AnthropicClient
+from agent_harness.types import Message, ToolSpec
 
 TOOL = ToolSpec("run", "Run a command", {"type": "object", "properties": {"command": {"type": "string"}}}, lambda command: "")
 THINKING = {"type": "thinking", "thinking": "", "signature": "sig-1"}
@@ -113,7 +113,7 @@ def test_a_reply_that_hit_an_output_limit_is_marked_as_cut_off(api, stop_reason)
 def test_a_refusal_stops_the_run_and_says_why(api):
     api.reply(stop_reason="refusal", stop_details={"type": "refusal", "category": "cyber", "explanation": "looks like an exploit"})
 
-    with pytest.raises(FactoryError, match=r"anthropic:m declined.*cyber.*looks like an exploit"):
+    with pytest.raises(HarnessError, match=r"anthropic:m declined.*cyber.*looks like an exploit"):
         ask()
 
 
@@ -130,7 +130,7 @@ def test_a_reply_lost_on_the_way_is_asked_for_again(api, lost):
 def test_replies_that_keep_getting_lost_stop_the_run_with_a_message(api, lost):
     api.reply({"type": "text", "text": "half"}, lost=lost)
 
-    with pytest.raises(FactoryError, match="the call to anthropic:m failed"):
+    with pytest.raises(HarnessError, match="the call to anthropic:m failed"):
         ask()
     assert len(api.requests) == 3
 

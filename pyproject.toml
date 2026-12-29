@@ -1,5 +1,5 @@
 [project]
-name = "software-factory"
+name = "agent-harness"
 version = "0.1.0"
 description = "Model-agnostic agent harness that turns Jira bug tickets and intent.md files into tested branches"
 requires-python = ">=3.11"
@@ -9,7 +9,7 @@ dependencies = ["anthropic", "openai", "google-genai"]
 dev = ["pytest"]
 
 [project.scripts]
-factory = "factory.cli:main"
+agent-harness = "agent_harness.cli:main"
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -19,7 +19,7 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-factory = ["defaults/*", "defaults/agents/*.md"]
+agent_harness = ["defaults/*", "defaults/agents/*.md"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from factory import FactoryError, require_env
+from agent_harness import HarnessError, require_env
+from agent_harness.tools import ToolError, confine
 
 
 @dataclass(frozen=True)
@@ -38,15 +39,18 @@ def from_jira(key: str) -> WorkItem:
         with urllib.request.urlopen(request, timeout=60) as response:
             fields = json.load(response)["fields"]
     except urllib.error.URLError as error:  # includes HTTP errors: a wrong key, an expired token
-        raise FactoryError(f"could not fetch {key} from {base}: {error}") from error
+        raise HarnessError(f"could not fetch {key} from {base}: {error}") from error
     return WorkItem("bugfix", key, f"{key}: {fields['summary']}", fields["description"] or "")
 
 
 def from_intent(root: Path, path: str) -> WorkItem:
     """Read an intent file that is committed in the target repo."""
-    file = root / path
+    try:
+        file = confine(root, path)  # a repo could commit a link to a private file on this machine
+    except ToolError as error:
+        raise HarnessError(f"cannot read the intent file: {error}") from error
     if not file.is_file():
-        raise FactoryError(f"{path} does not exist in the repository")
+        raise HarnessError(f"{path} does not exist in the repository")
     body = file.read_text()
     heading = re.search(r"^#\s+(.+)$", body, re.MULTILINE)
     title = heading.group(1).strip() if heading else Path(path).stem
