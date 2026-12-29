@@ -4,6 +4,7 @@ import subprocess
 from pathlib import Path
 
 COMMAND_TIMEOUT = 900  # seconds
+TIMED_OUT = 124  # the exit code of a command that ran out of time, as `timeout` reports it
 
 
 class LocalSandbox:
@@ -28,7 +29,7 @@ class LocalSandbox:
                 timeout=COMMAND_TIMEOUT,
             )
         except subprocess.TimeoutExpired:
-            return 124, f"timed out after {COMMAND_TIMEOUT}s"
+            return TIMED_OUT, f"timed out after {COMMAND_TIMEOUT}s"
         return done.returncode, done.stdout
 
     def close(self) -> None:

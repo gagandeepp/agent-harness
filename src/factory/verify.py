@@ -8,8 +8,8 @@ subjective, and a gate stops at the first failure:
    so the harness restores it if the fix stage touched it. This catches a fix that passes by
    weakening the test.
 2. The repository's own commands (tests, lint). Exit codes; nothing to argue with.
-3. A reviewer agent that reads the diff against the work item. A second opinion on what tests
-   cannot see: scope creep, a fix that misses the reported case.
+3. An agent that reads the diff against the work item. A second opinion on what tests cannot see:
+   a test that fails for the wrong reason, scope creep, a fix that misses the reported case.
 4. A person, for the spec and the plan.
 
 The agent's own claim that it is finished is never one of the checks.
@@ -20,6 +20,7 @@ import shutil
 from pathlib import Path
 
 from factory.runtime import Run, run_named_agent
+from factory.sandbox import TIMED_OUT
 from factory.tools import truncate
 from factory.workspace import git
 
@@ -40,19 +41,30 @@ def checks_pass(run: Run) -> str:
 
 
 def bug_reproduced(run: Run) -> str:
-    code, _ = run.sandbox.run(run.config.test)
+    code, output = run.sandbox.run(run.config.test)
     if code == 0:
         return f"`{run.config.test}` still passes, so no test reproduces the bug yet."
+    if code == TIMED_OUT:
+        return (
+            f"`{run.config.test}` timed out, which does not show the bug. If the bug is a hang, give the "
+            "new test a short timeout of its own so that it fails."
+        )
+    git(run.root, "add", "-A")
+    changed = git(run.root, "diff", "--cached", "--name-only", "--diff-filter=d", "-z").split("\0")[:-1]
+    if not changed:
+        return f"`{run.config.test}` fails, but no test was added."
+    irregular = [path for path in changed if _link_on(run.root, Path(path)) or not (run.root / path).is_file()]
+    if irregular:
+        return f"Replace these with regular files, or remove them: {', '.join(irregular)}"
+    evidence = f"# Output of `{run.config.test}`, which exited {code}\n\n{truncate(output)}"
+    objection = _review(run, "repro-check", evidence)
+    if objection:
+        return objection
     # Keep the reproducing test as written, for the oracle check after the fix.
     snapshot = _snapshot_dir(run)
-    changed = git(run.root, "ls-files", "-m", "-o", "--exclude-standard").splitlines()
-    links = [path for path in changed if _link_on(run.root, Path(path))]
-    if links:
-        return f"Replace these symbolic links with regular files, or remove them: {', '.join(links)}"
     for path in changed:
-        if (run.root / path).is_file():
-            (snapshot / path).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(run.root / path, snapshot / path)
+        (snapshot / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(run.root / path, snapshot / path)
     return ""
 
 
@@ -72,20 +84,27 @@ def approved(run: Run, path: Path) -> str:
 
 
 def reviewed(run: Run) -> str:
+    return _review(run, "reviewer")
+
+
+def _review(run: Run, agent: str, evidence: str = "") -> str:
+    """Have a reviewing agent judge the diff. `evidence` is anything it needs beyond the diff."""
     git(run.root, "add", "-A")
-    diff = git(run.root, "diff", "--cached")
+    # The flags stop a .gitattributes entry or a stray byte from reducing a file to "Binary files differ".
+    diff = git(run.root, "diff", "--cached", "--text", "--no-ext-diff", "--no-textconv")
     # Never cut the diff to fit: a pass would then cover changes the reviewer was not shown.
     if len(diff) > MAX_DIFF:
         return (
             f"The diff is {len(diff)} characters, too large to review whole (the limit is {MAX_DIFF}). "
             "Remove anything the work item does not need."
         )
-    task = f"# Work item: {run.item.title}\n\n{run.item.body}\n\n# Diff under review\n\n{diff}"
-    reply = run_named_agent(run, "reviewer", task).answer.strip()
+    parts = [f"# Work item: {run.item.title}", run.item.body, evidence, f"# Diff under review\n\n{diff}"]
+    task = "\n\n".join(part for part in parts if part)
+    reply = run_named_agent(run, agent, task).answer.strip()
     if not PASS.match(reply) and not FAIL.search(reply):
         # Not the author's fault, so ask the reviewer again before spending a stage attempt on it.
         task += "\n\n# Note\n\nAn earlier review gave no verdict. Start your reply with the verdict line."
-        reply = run_named_agent(run, "reviewer", task).answer.strip()
+        reply = run_named_agent(run, agent, task).answer.strip()
     if PASS.match(reply) and not FAIL.search(reply):
         return ""
     return f"The reviewer rejected the change:\n{reply or '(it gave no verdict)'}"

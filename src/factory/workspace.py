@@ -16,7 +16,8 @@ Mode = Literal["shadow", "branch", "draft-pr"]
 
 
 def git(root: Path, *args: str) -> str:
-    done = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
+    # Diffs and file names can hold bytes that are not valid text; those must not stop a run.
+    done = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, errors="replace")
     if done.returncode:
         raise FactoryError(f"git {' '.join(args)} failed:\n{done.stderr.strip()}")
     return done.stdout

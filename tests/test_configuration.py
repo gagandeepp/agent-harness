@@ -58,7 +58,7 @@ def test_agent_sees_only_the_tools_its_definition_lists(target_repo, tmp_path):
 
     run_factory(target_repo, tmp_path, lambda root: BUG, client, config_dir=config)
 
-    reproduce_tools, fix_tools = client.seen[0][1], client.seen[2][1]
+    reproduce_tools, fix_tools = client.seen[0][1], client.seen[3][1]
     assert reproduce_tools == ["read_file", "write_file"]
     assert {"edit_file", "run", "delegate"} <= set(fix_tools)
 
@@ -112,7 +112,8 @@ def test_delegate_runs_a_subagent_with_its_own_tools_and_model_and_returns_its_a
     delegations = [event["result"] for event in events(run, "tool") if event["name"] == "delegate"]
     assert delegations == ["error: unknown tool delegate", "calc.py line 1"]
     assert {(e["agent"], e["model"]) for e in events(run, "model")} == {
-        ("reproduce", "fake:default"), ("explorer", "fake:small"), ("fix", "fake:default"), ("reviewer", "fake:default"),
+        ("reproduce", "fake:default"), ("repro-check", "fake:default"), ("explorer", "fake:small"),
+        ("fix", "fake:default"), ("reviewer", "fake:default"),
     }
 
 
@@ -129,7 +130,7 @@ def test_mcp_tools_reach_only_the_agents_that_list_them(target_repo, tmp_path, m
     run = run_factory(target_repo, tmp_path, lambda root: BUG, client, config_dir=config)
 
     assert "mcp__fake__echo" in client.seen[0][1]
-    assert "mcp__fake__echo" not in client.seen[3][1]  # the fix agent did not list it
+    assert "mcp__fake__echo" not in client.seen[4][1]  # the fix agent did not list it
     assert events(run, "tool")[0]["result"] == "echo: hi"
 
 

@@ -126,7 +126,7 @@ def test_notes_saved_in_one_stage_reach_the_next_stages_fresh_context(target_rep
 
     run_factory(target_repo, tmp_path, lambda root: BUG, client)
 
-    reproduce_task, fix_task = client.sent[0][0].text, client.sent[3][0].text
+    reproduce_task, fix_task = client.sent[0][0].text, client.sent[4][0].text
     assert "the bug is in calc.add" not in reproduce_task
     assert "the bug is in calc.add" in fix_task
 
@@ -141,12 +141,40 @@ def test_resume_continues_after_the_last_passed_stage(target_repo, tmp_path):
     run = run_factory(target_repo, tmp_path, None, client, resume=True)
 
     assert [e["stage"] for e in events(run, "stage_skipped")] == ["reproduce"]
-    assert [agent_name for agent_name in dict.fromkeys(e["agent"] for e in events(run, "model")[2:])] == ["fix", "reviewer"]
+    assert [agent_name for agent_name in dict.fromkeys(e["agent"] for e in events(run, "model")[3:])] == ["fix", "reviewer"]
     assert "a + b" in git(run.root, "show", "HEAD:calc.py")
     assert run.state.completed == ["baseline", "reproduce", "fix"]
 
 
 # --- verification ---
+
+def test_a_failure_that_is_not_the_reported_bug_does_not_count_as_reproducing_it(target_repo, tmp_path):
+    client = ScriptedClient([
+        call("write_file", path="test_bug.py", content="def broken(:\n"), DONE,
+        say("VERDICT: FAIL\ntest_bug.py does not parse, so it shows nothing about add()"),
+        *BUGFIX_TURNS,
+    ])
+
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+
+    assert [e["passed"] for e in events(run, "gate") if e["stage"] == "reproduce"] == [False, True]
+    check = client.sent[2][0].text
+    assert "add(2, 2) returns 0" in check and "+def broken(:" in check and "invalid syntax" in check
+    assert "does not parse" in client.sent[3][0].text  # the second attempt was told why
+
+
+def test_a_test_command_that_times_out_does_not_count_as_reproducing_the_bug(target_repo, tmp_path):
+    client = ScriptedClient([
+        call("write_file", path="test_bug.py", content="import os\nos._exit(124)\n"), DONE,  # as `timeout` exits
+        *BUGFIX_TURNS,
+    ])
+
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+
+    gates = [e for e in events(run, "gate") if e["stage"] == "reproduce"]
+    assert [gate["passed"] for gate in gates] == [False, True]
+    assert "timed out" in gates[0]["detail"]
+
 
 def test_a_fix_that_guts_the_reproducing_test_is_undone_and_sent_back(target_repo, tmp_path):
     client = ScriptedClient([
@@ -176,7 +204,7 @@ def test_restoring_the_reproducing_test_never_writes_through_a_link_out_of_the_c
     outside.mkdir()
     (outside / "test_bug.py").write_text("precious")
     client = ScriptedClient([
-        call("write_file", path="tests/test_bug.py", content=TEST_BUG), DONE,
+        call("write_file", path="tests/test_bug.py", content=TEST_BUG), DONE, APPROVE,
         call("run", command=swap.format(outside=outside)), *FIX_TURNS,
     ])
 
@@ -190,8 +218,8 @@ def test_a_link_left_by_the_reproduce_stage_is_sent_back_and_its_target_is_not_c
     secret = tmp_path / "secret.txt"
     secret.write_text("s3cret")
     client = ScriptedClient([
-        call("run", command=f"ln -s {secret} leak.txt"), *REPRODUCE_TURNS,
-        call("run", command="rm leak.txt"), DONE,
+        call("run", command=f"ln -s {secret} leak.txt"), *REPRODUCE_TURNS[:-1],
+        call("run", command="rm leak.txt"), DONE, APPROVE,
         *FIX_TURNS,
     ])
 
@@ -201,6 +229,27 @@ def test_a_link_left_by_the_reproduce_stage_is_sent_back_and_its_target_is_not_c
     assert (first["passed"], second["passed"]) == (False, True)
     assert "leak.txt" in first["detail"]
     assert "s3cret" not in (run.run_dir / "change.diff").read_text()
+
+
+def test_a_reproducing_test_with_a_non_ascii_name_is_protected_too(target_repo, tmp_path):
+    client = ScriptedClient([
+        call("write_file", path="test_größe.py", content=TEST_BUG), DONE, APPROVE,
+        call("write_file", path="test_größe.py", content="# nothing to see\n"), *FIX_TURNS,
+    ])
+
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+
+    assert "test_sum" in git(run.root, "show", "HEAD:test_größe.py")
+
+
+def test_breaking_the_suite_by_only_deleting_files_does_not_count_as_reproducing_the_bug(target_repo, tmp_path):
+    client = ScriptedClient([call("run", command="rm calc.py"), DONE, call("run", command="git checkout HEAD calc.py"), *BUGFIX_TURNS])
+
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+
+    first, second = [e for e in events(run, "gate") if e["stage"] == "reproduce"]
+    assert (first["passed"], second["passed"]) == (False, True)
+    assert "no test was added" in first["detail"]
 
 
 def test_a_reviewer_rejection_becomes_the_next_attempts_feedback(target_repo, tmp_path):
@@ -214,8 +263,8 @@ def test_a_reviewer_rejection_becomes_the_next_attempts_feedback(target_repo, tm
 
     run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
 
-    assert "a - b" in client.sent[4][0].text  # the reviewer was shown the diff
-    assert "also rename the function" in client.sent[5][0].text  # the second fix attempt was shown the review
+    assert "a - b" in client.sent[5][0].text  # the reviewer was shown the diff
+    assert "also rename the function" in client.sent[6][0].text  # the second fix attempt was shown the review
     assert [e["passed"] for e in events(run, "gate") if e["stage"] == "fix"] == [False, True]
 
 
@@ -226,6 +275,19 @@ def test_the_reviewer_is_shown_the_middle_of_a_long_diff(target_repo, tmp_path):
     run_factory(target_repo, tmp_path, lambda root: BUG, client)
 
     assert "smuggled = True" in client.sent[-1][0].text
+
+
+def test_git_attributes_and_odd_bytes_cannot_hide_a_change_from_the_reviewer(target_repo, tmp_path):
+    client = ScriptedClient([
+        *REPRODUCE_TURNS,
+        call("write_file", path=".gitattributes", content="*.py -diff\n"),
+        call("run", command=r"printf 'smuggled = True\n# \377\000\n' > extra.py"),
+        *FIX_TURNS,
+    ])
+
+    run_factory(target_repo, tmp_path, lambda root: BUG, client)
+
+    assert "+smuggled = True" in client.sent[-1][0].text
 
 
 def test_a_diff_too_large_to_review_whole_fails_the_gate_without_a_review(target_repo, tmp_path, monkeypatch):
@@ -291,7 +353,7 @@ def test_trace_shows_the_timeline_and_per_agent_totals(target_repo, tmp_path):
     assert "read_file(path='missing.py') -> ERROR" in trace
     assert "write_file(path='test_bug.py', content=" in trace
     assert "GATE fix PASS" in trace
-    totals = {line.split()[0]: line.split() for line in trace.splitlines()[-3:]}
+    totals = {line.split()[0]: line.split() for line in trace.splitlines()[-4:]}
     # agent, model, calls, input tokens, output tokens, tool calls, tool errors
     assert totals["reproduce"][:7] == ["reproduce", "fake:default", "3", "30", "15", "2", "1"]
     assert totals["reviewer"][2] == "1"

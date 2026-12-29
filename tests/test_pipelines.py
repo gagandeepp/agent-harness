@@ -80,14 +80,14 @@ def test_eval_runs_trials_against_the_real_fixs_tests_and_compare_flags_a_regres
     cheat = "def add(a, b):\n    return 4 if (a, b) == (2, 2) else a - b\n"
     client = ScriptedClient([
         *BUGFIX_TURNS,
-        call("write_file", path="test_bug.py", content=TEST_BUG), DONE,
+        call("write_file", path="test_bug.py", content=TEST_BUG), DONE, APPROVE,
         call("write_file", path="calc.py", content=cheat), DONE, APPROVE,
     ])
 
     results = evaluate(cases, "fake:default", lambda model: client, tmp_path / "evals", use_docker=False, trials=2)
 
     assert [result.outcome for result in results] == ["resolved", "gates passed but oracle tests fail"]
-    assert (results[0].model_calls, results[0].input_tokens, results[0].output_tokens) == (5, 50, 25)
+    assert (results[0].model_calls, results[0].input_tokens, results[0].output_tokens) == (6, 60, 30)
     card = scorecard(results, "fake:default")
     assert (card["pass_rate"], card["cases"]["ABC-1"]["passed"]) == (0.5, 1)
     perfect = scorecard([results[0], results[0]], "fake:other")

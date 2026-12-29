@@ -71,7 +71,7 @@ def say(text: str) -> Message:
 
 DONE = say("done")
 APPROVE = say("VERDICT: PASS")
-REPRODUCE_TURNS = [call("write_file", path="test_bug.py", content=TEST_BUG), DONE]
+REPRODUCE_TURNS = [call("write_file", path="test_bug.py", content=TEST_BUG), DONE, APPROVE]
 FIX_TURNS = [call("edit_file", path="calc.py", old="a - b", new="a + b"), DONE, APPROVE]
 BUGFIX_TURNS = [*REPRODUCE_TURNS, *FIX_TURNS]
 
