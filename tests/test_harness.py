@@ -97,6 +97,28 @@ def test_an_agent_whose_every_reply_is_cut_off_is_stopped(tmp_path):
     assert (result.stop_reason, result.steps) == ("stuck", 5)
 
 
+def test_a_tool_call_is_announced_before_it_runs_and_its_result_carries_the_same_id(tmp_path):
+    seen = []
+
+    class Sink:
+        def emit(self, kind, data):
+            seen.append((kind, data))
+
+    def echo(text):
+        seen.append(("ran", {}))
+        return text
+
+    client = ScriptedClient([call("echo", text="hi"), call("nope"), say("done")])
+    run_agent(client, "system", "task", [replace(ECHO, run=echo)], Sink(), "a", "m")
+
+    assert [kind for kind, _ in seen if kind in ("tool_start", "ran", "tool")] == [
+        "tool_start", "ran", "tool", "tool_start", "tool",
+    ]
+    starts = [data for kind, data in seen if kind == "tool_start"]
+    assert starts[0] == {"agent": "a", "step": 1, "id": "call-echo", "name": "echo", "args": {"text": "hi"}}
+    assert [data["id"] for kind, data in seen if kind == "tool"] == ["call-echo", "call-nope"]
+
+
 # --- context ---
 
 def test_compaction_does_nothing_under_budget_or_with_only_recent_turns():

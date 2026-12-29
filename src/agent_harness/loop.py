@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass
 
 from agent_harness.context import Context, compact
-from agent_harness.events import EventLog
+from agent_harness.events import EventSink
 from agent_harness.model import ModelClient
 from agent_harness.tools import ToolError
 from agent_harness.types import AgentResult, JsonObject, Message, ToolCall, ToolSpec
@@ -41,7 +41,7 @@ def run_agent(
     system: str,
     task: str,
     tools: list[ToolSpec],
-    log: EventLog,
+    log: EventSink,
     agent: str,
     model: str,
     limits: Limits = Limits(),
@@ -84,10 +84,11 @@ def run_agent(
         # Observe: run every action and collect what came back.
         this_step = []
         for call in calls:
+            emit("tool_start", {"step": step, "id": call.id, "name": call.name, "args": call.args})
             started = time.monotonic()
             result, ok = _call_tool(by_name, call)
             emit("tool", {
-                "step": step, "name": call.name, "args": call.args, "result": result,
+                "step": step, "id": call.id, "name": call.name, "args": call.args, "result": result,
                 "ok": ok, "duration_ms": _elapsed_ms(started),
             })
             this_step.append((call.name, call.args, result))
