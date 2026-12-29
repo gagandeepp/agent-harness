@@ -10,7 +10,7 @@ Everything here runs without a model, so you can study it offline:
 
 ```sh
 pip install -e ".[dev]"
-pytest                      # 34 tests; each one drives the harness with a scripted fake model
+pytest                      # 78 tests; each one drives the harness with a scripted fake model
 ```
 
 `tests/conftest.py` holds the fake: `ScriptedClient` replays a list of assistant turns and
@@ -85,6 +85,9 @@ it has and exposes them as more `ToolSpec`s.
 - One container per run, with the checkout mounted in.
 - `.git` is mounted read-only. The harness later runs `git commit` on your machine, and a
   writable `.git` would let the agent plant a hook that runs there.
+- The container is frozen (`docker pause`) while a file tool or a gate touches the checkout from
+  outside. Otherwise a process the agent left running could swap a path for a link to one of your
+  files, after the path was checked and before it is used.
 - The network is disconnected after the setup command, so nothing can be fetched or sent out
   while the agent works.
 - Memory and process limits, and a timeout on every command.
@@ -142,11 +145,15 @@ on failure start a fresh attempt whose task includes the gate's output, three ti
 | Layer | Check | Catches |
 |---|---|---|
 | Baseline | Tests and lint pass before any change | A repo whose checks cannot be trusted as a gate |
-| Reproduction | The test command fails after the reproduce stage | A "fix" for a bug nobody demonstrated |
+| Reproduction | The test command fails, without timing out, after the reproduce stage added a file | A "fix" for a bug nobody demonstrated |
+| Repro-check agent | A second agent reads the new test and its output against the ticket | A test that fails for the wrong reason, such as a syntax error |
 | Evidence protection | The reproducing test is restored if the fix stage changed it | Passing by weakening the test |
 | Commands | Tests and lint pass | Broken code |
 | Reviewer agent | A second agent reads the diff against the ticket | What tests cannot see: scope creep, special-casing |
 | Person | Approval of `spec.md` and `plan.md` | Building the wrong thing |
+
+A reviewing agent sees the whole diff or the gate fails: a pass must not cover changes it was not
+shown. What it reviews is what the harness staged, and that is also what gets committed.
 
 The reviewer is the weakest layer and it is placed last on purpose: it only runs on work that
 already passed everything objective. Give it a different model from the author (`model:` in
@@ -162,8 +169,8 @@ wrong you need to see every one of them, and when it goes right you need to know
 
 **How it works here.** Everything the harness does goes through `EventLog.emit` into one
 append-only file, `events.jsonl`: each model call with its reasoning, tokens and latency; each
-tool call with arguments, result, success and duration; each compaction, stop, stage and gate.
-Nothing is logged anywhere else, so that file is the complete record.
+tool call with arguments, result, success and duration; each compaction, stop, stage and gate;
+and the error that ended a run early. Nothing is logged anywhere else, so that file is the complete record.
 
 `factory trace <run>` (`trace.py`) reads it back as a timeline and a cost table:
 
@@ -177,6 +184,7 @@ Nothing is logged anywhere else, so that file is the complete record.
 ...
 agent       model            calls   in tok  out tok  tools  errors  model s  tool s
 reproduce   fake:default         4       40       20      3       0      0.0     0.0
+repro-check fake:default         1       10        5      0       0      0.0     0.0
 fix         fake:default         4       40       20      2       0      0.0     0.0
 reviewer    fake:default         1       10        5      0       0      0.0     0.0
 ```

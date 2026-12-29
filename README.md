@@ -20,7 +20,8 @@ factory run --repo owner/name --intent docs/kudos/intent.md --model openai:<mode
 # See what a run did, step by step, and what it cost
 factory trace runs/<timestamp>
 
-# Continue a run that crashed or was stopped, after its last passed stage
+# Continue a run that crashed or was stopped, after its last passed stage. On a finished run this
+# only delivers again: after a failed push, or to take a shadow run further with --mode draft-pr
 factory resume runs/<timestamp> --model openai:<model-id>
 
 # Score a model on past tickets, then compare two scorecards
@@ -123,7 +124,8 @@ final answer returns. This keeps a long search out of the caller's context, and 
 model do the reading. Delegation is one level deep.
 
 The built-in `explorer` is a read-only search subagent that every stage agent may call. The
-built-in `reviewer` is run by the harness itself, as the last check on a fix or a feature.
+built-in `reviewer` and `repro-check` are run by the harness itself: `reviewer` as the last check on
+a fix or a feature, `repro-check` to judge whether a failing test shows the reported bug.
 
 ### MCP servers
 
@@ -175,7 +177,7 @@ Git and GitHub access use whatever `git` and `gh` are already signed in with on 
 
 | | Stages | Gate after each stage |
 |---|---|---|
-| Bug ticket | reproduce, fix | The test command fails after reproduce. After fix: the reproducing test is restored if it was changed, test and lint pass, and the reviewer agent passes the diff |
+| Bug ticket | reproduce, fix | After reproduce: the test command fails without timing out, and the `repro-check` agent agrees that the new test fails because of the reported bug. After fix: the reproducing test is restored if it was changed, test and lint pass, and the reviewer agent passes the diff |
 | intent.md | spec, plan, implement | A person approves `spec.md` and `plan.md` (written next to the intent). After implement: test and lint pass, and the reviewer agent passes the diff |
 
 Both start by checking that test and lint pass on the untouched repo. A stage that fails its
@@ -195,7 +197,8 @@ compaction when its conversation outgrows the context budget. The limits are in 
 
 ## Sandbox
 
-Agent shell commands run in one Docker container per run. `.git` is mounted read-only and the
+Agent shell commands run in one Docker container per run, which is frozen while the harness itself
+reads or writes files in the checkout. `.git` is mounted read-only and the
 network is disconnected after `setup`. `--no-sandbox` runs commands directly on this machine
 instead, with no isolation.
 
