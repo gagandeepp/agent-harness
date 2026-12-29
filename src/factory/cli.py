@@ -106,7 +106,7 @@ def main() -> None:
             config_dir=args.config,
         ) as run:
             PIPELINES[run.item.kind](run)
-            print(deliver(run.root, run.item, args.mode, run_dir))
+            print(deliver(run.root, run.item, args.mode, run_dir, run.state.base))
     except FactoryError as error:
         sys.exit(f"factory: {error}\ninspect: factory trace {run_dir}\ncontinue: factory resume {run_dir} --model ...")
 

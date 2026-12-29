@@ -78,9 +78,9 @@ BUGFIX_TURNS = [*REPRODUCE_TURNS, *FIX_TURNS]
 
 def run_factory(
     repo, tmp_path, load_item, client, approve=lambda path: "", config_dir=None, client_for=None,
-    limits=Limits(), resume=False,
+    limits=Limits(), resume=False, mode="shadow",
 ):
-    """Run the matching pipeline in shadow mode against a local repo, with no sandbox."""
+    """Run the matching pipeline, by default in shadow mode, against a local repo, with no sandbox."""
     run_dir = tmp_path / "run"
     if not resume:
         create_run(run_dir, str(repo), None, load_item)
@@ -89,7 +89,7 @@ def run_factory(
         use_docker=False, approve=approve, config_dir=config_dir, limits=limits,
     ) as run:
         PIPELINES[run.item.kind](run)
-        deliver(run.root, run.item, "shadow", run_dir)
+        deliver(run.root, run.item, mode, run_dir, run.state.base)
         return run
 
 

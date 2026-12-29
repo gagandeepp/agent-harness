@@ -18,7 +18,7 @@ from factory.sandbox import DockerSandbox, LocalSandbox, Sandbox
 from factory.state import RunState
 from factory.tools import ToolError, build_tools
 from factory.types import AgentResult, ToolSpec
-from factory.workspace import clone, start_branch
+from factory.workspace import clone, git, start_branch
 
 
 @dataclass(frozen=True)
@@ -52,7 +52,7 @@ def create_run(run_dir: Path, repo: str, ref: str | None, load_item: Callable[[P
     clone(repo, root, ref)
     item = load_item(root)
     start_branch(root, item)
-    RunState(item).save(run_dir / "state.json")
+    RunState(item, base=git(root, "rev-parse", "HEAD").strip()).save(run_dir / "state.json")
 
 
 @contextmanager
