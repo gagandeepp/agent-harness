@@ -3,7 +3,8 @@ verification layers, and the trace."""
 
 import pytest
 from conftest import (
-    APPROVE, BUG, BUGFIX_TURNS, DONE, FIX_TURNS, REPRODUCE_TURNS, ScriptedClient, call, events, run_factory, say,
+    APPROVE, BUG, BUGFIX_TURNS, DONE, FIX_TURNS, REPRODUCE_TURNS, TEST_BUG, ScriptedClient, call, commit, events,
+    run_factory, say,
 )
 
 from factory.context import CLEARED, Context, compact
@@ -160,6 +161,45 @@ def test_a_fix_that_guts_the_reproducing_test_is_undone_and_sent_back(target_rep
     assert "The harness has restored them" in fix_gates[0]["detail"]
     assert "test_sum" in git(run.root, "show", "HEAD:test_bug.py")
     assert "a + b" in git(run.root, "show", "HEAD:calc.py")
+
+
+@pytest.mark.parametrize("swap", [
+    "rm tests/test_bug.py && ln -s {outside}/test_bug.py tests/test_bug.py",
+    "rm -r tests && ln -s {outside} tests",
+])
+def test_restoring_the_reproducing_test_never_writes_through_a_link_out_of_the_checkout(target_repo, tmp_path, swap):
+    (target_repo / "tests").mkdir()
+    (target_repo / "tests" / "__init__.py").write_text("")
+    commit(target_repo, "add a tests package")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "test_bug.py").write_text("precious")
+    client = ScriptedClient([
+        call("write_file", path="tests/test_bug.py", content=TEST_BUG), DONE,
+        call("run", command=swap.format(outside=outside)), *FIX_TURNS,
+    ])
+
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+
+    assert (outside / "test_bug.py").read_text() == "precious"
+    assert "test_sum" in git(run.root, "show", "HEAD:tests/test_bug.py")
+
+
+def test_a_link_left_by_the_reproduce_stage_is_sent_back_and_its_target_is_not_copied(target_repo, tmp_path):
+    secret = tmp_path / "secret.txt"
+    secret.write_text("s3cret")
+    client = ScriptedClient([
+        call("run", command=f"ln -s {secret} leak.txt"), *REPRODUCE_TURNS,
+        call("run", command="rm leak.txt"), DONE,
+        *FIX_TURNS,
+    ])
+
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+
+    first, second = [e for e in events(run, "gate") if e["stage"] == "reproduce"]
+    assert (first["passed"], second["passed"]) == (False, True)
+    assert "leak.txt" in first["detail"]
+    assert "s3cret" not in (run.run_dir / "change.diff").read_text()
 
 
 def test_a_reviewer_rejection_becomes_the_next_attempts_feedback(target_repo, tmp_path):

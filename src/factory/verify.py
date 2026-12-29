@@ -38,7 +38,11 @@ def bug_reproduced(run: Run) -> str:
         return f"`{run.config.test}` still passes, so no test reproduces the bug yet."
     # Keep the reproducing test as written, for the oracle check after the fix.
     snapshot = _snapshot_dir(run)
-    for path in git(run.root, "ls-files", "-m", "-o", "--exclude-standard").splitlines():
+    changed = git(run.root, "ls-files", "-m", "-o", "--exclude-standard").splitlines()
+    links = [path for path in changed if _link_on(run.root, Path(path))]
+    if links:
+        return f"Replace these symbolic links with regular files, or remove them: {', '.join(links)}"
+    for path in changed:
         if (run.root / path).is_file():
             (snapshot / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(run.root / path, snapshot / path)
@@ -75,11 +79,15 @@ def _restore_reproducing_test(run: Run) -> str:
     snapshot = _snapshot_dir(run)
     restored = []
     for original in snapshot.rglob("*"):
-        target = run.root / original.relative_to(snapshot)
-        if original.is_file() and (not target.is_file() or target.read_bytes() != original.read_bytes()):
+        path = original.relative_to(snapshot)
+        target = run.root / path
+        link = _link_on(run.root, path)
+        if original.is_file() and (link or not target.is_file() or target.read_bytes() != original.read_bytes()):
+            if link:
+                link.unlink()
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(original, target)
-            restored.append(str(original.relative_to(snapshot)))
+            restored.append(str(path))
     if not restored:
         return ""
     run.log.emit("restored", {"files": restored})
@@ -91,6 +99,16 @@ def _restore_reproducing_test(run: Run) -> str:
         f"restored them and they are not yours to edit. With the original reproducing test, "
         f"`{run.config.test}` fails; fix the product code instead:\n{truncate(output)}"
     )
+
+
+def _link_on(root: Path, path: Path) -> Path | None:
+    """The first symbolic link on the way from `root` down to `path`, if any.
+
+    These copies run on the host, outside the sandbox, so following a link the agent made would
+    read or overwrite files outside the checkout.
+    """
+    steps = [root / step for step in reversed((path, *path.parents))]
+    return next((step for step in steps if step.is_symlink()), None)
 
 
 def _snapshot_dir(run: Run) -> Path:
