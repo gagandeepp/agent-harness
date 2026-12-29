@@ -13,7 +13,7 @@ CUT_OFF = ("max_tokens", "model_context_window_exceeded")
 
 
 def to_payload(
-    model: str, system: str, messages: list[Message], tools: list[ToolSpec]
+    model: str, system: str, messages: list[Message], tools: list[ToolSpec], effort: str = ""
 ) -> JsonObject:
     out: list[JsonObject] = []
     for message in messages:
@@ -38,6 +38,8 @@ def to_payload(
         "system": system,
         "messages": out,
     }
+    if effort:
+        payload["output_config"] = {"effort": effort}
     if tools:
         payload["tools"] = [
             {"name": tool.name, "description": tool.description, "input_schema": tool.parameters}
@@ -78,15 +80,18 @@ def parse_response(reply: Reply) -> ModelResponse:
 
 
 class AnthropicClient:
-    def __init__(self, model: str) -> None:
+    def __init__(self, model: str, api_key: str | None = None, effort: str = "") -> None:
         self.model = model
-        self.client = Anthropic(api_key=require_env("ANTHROPIC_API_KEY"), timeout=TIMEOUT_SECONDS)
+        self.effort = effort
+        if api_key is None:
+            api_key = require_env("ANTHROPIC_API_KEY")
+        self.client = Anthropic(api_key=api_key, timeout=TIMEOUT_SECONDS)
 
     def complete(
         self, system: str, messages: list[Message], tools: list[ToolSpec]
     ) -> ModelResponse:
         try:
-            reply = self._stream(to_payload(self.model, system, messages, tools))
+            reply = self._stream(to_payload(self.model, system, messages, tools, self.effort))
         # Broad because errors while a reply streams in come from the SDK's HTTP library, unwrapped.
         except Exception as error:
             raise HarnessError(f"the call to anthropic:{self.model} failed: {error}") from error

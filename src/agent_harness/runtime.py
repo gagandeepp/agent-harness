@@ -30,7 +30,7 @@ class Run:
     definitions: Definitions
     tools: list[ToolSpec]  # every tool that exists in this run: built-in plus MCP
     default_model: str
-    client_for: Callable[[str], ModelClient]  # "provider:model" -> client
+    client_for: Callable[[str, str], ModelClient]  # ("provider:model", effort) -> client
     sandbox: Sandbox
     log: EventLog
     approve: Callable[[Path], str]  # "" to approve, otherwise the reviewer's feedback
@@ -60,7 +60,7 @@ def open_run(
     *,
     run_dir: Path,
     default_model: str,
-    client_for: Callable[[str], ModelClient],
+    client_for: Callable[[str, str], ModelClient],
     use_docker: bool,
     approve: Callable[[Path], str],
     config_dir: Path | None = None,
@@ -113,7 +113,7 @@ def run_named_agent(run: Run, name: str, task: str, is_subagent: bool = False) -
     if run.notes.is_file():
         task += f"\n\n# Notes saved earlier in this run\n\n{run.notes.read_text()}"
     return run_agent(
-        run.client_for(model), system, task, tools, run.log, agent=name, model=model, limits=run.limits
+        run.client_for(model, agent.effort), system, task, tools, run.log, agent=name, model=model, limits=run.limits
     )
 
 

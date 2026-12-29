@@ -65,7 +65,7 @@ def run_harness(
     if not resume:
         create_run(run_dir, str(repo), None, load_item)
     with open_run(
-        run_dir=run_dir, default_model="fake:default", client_for=client_for or (lambda model: client),
+        run_dir=run_dir, default_model="fake:default", client_for=client_for or (lambda model, effort: client),
         use_docker=False, approve=approve, config_dir=config_dir, limits=limits,
     ) as run:
         PIPELINES[run.item.kind](run)

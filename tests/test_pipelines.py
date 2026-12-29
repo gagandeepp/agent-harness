@@ -127,7 +127,7 @@ def test_eval_runs_trials_against_the_real_fixs_tests_and_compare_flags_a_regres
         call("write_file", path="calc.py", content=cheat), DONE, APPROVE,
     ])
 
-    results = evaluate(cases, "fake:default", lambda model: client, tmp_path / "evals", use_docker=False, trials=2)
+    results = evaluate(cases, "fake:default", lambda model, effort: client, tmp_path / "evals", use_docker=False, trials=2)
 
     assert [result.outcome for result in results] == ["resolved", "gates passed but oracle tests fail"]
     assert (results[0].model_calls, results[0].input_tokens, results[0].output_tokens) == (6, 60, 30)

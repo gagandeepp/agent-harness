@@ -15,7 +15,8 @@ from pathlib import Path
 from agent_harness import HarnessError
 
 DEFAULTS = Path(__file__).parent / "defaults"
-AGENT_FIELDS = {"name", "description", "tools", "skills", "subagents", "model"}
+AGENT_FIELDS = {"name", "description", "tools", "skills", "subagents", "model", "effort"}
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,7 @@ class AgentDef:
     skills: tuple[str, ...]
     subagents: tuple[str, ...]
     model: str  # "provider:model", or "" for the run's default
+    effort: str  # one of EFFORTS, or "" to leave it to the provider
 
 
 @dataclass(frozen=True)
@@ -91,6 +93,9 @@ def _load_agent(file: Path) -> AgentDef:
             f"{file}: frontmatter needs a description and allows only {sorted(AGENT_FIELDS)}; "
             f"unknown: {sorted(unknown)}"
         )
+    effort = fields.get("effort", "")
+    if effort and effort not in EFFORTS:
+        raise HarnessError(f"{file}: effort must be one of {', '.join(EFFORTS)}, not {effort!r}")
     return AgentDef(
         name=file.stem,
         description=fields["description"],
@@ -99,6 +104,7 @@ def _load_agent(file: Path) -> AgentDef:
         skills=_names(fields.get("skills", "")),
         subagents=_names(fields.get("subagents", "")),
         model=fields.get("model", ""),
+        effort=effort,
     )
 
 

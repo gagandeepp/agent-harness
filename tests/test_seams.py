@@ -130,6 +130,20 @@ def test_make_client_names_the_providers_it_knows():
         make_client("nope:m")
 
 
+@pytest.mark.parametrize(("spec", "key"), [("openai:m", "OPENAI_API_KEY"), ("gemini:m", "GEMINI_API_KEY")])
+def test_make_client_refuses_an_effort_for_a_provider_that_takes_none(monkeypatch, spec, key):
+    monkeypatch.setenv(key, "test-key")
+
+    with pytest.raises(HarnessError, match="effort"):
+        make_client(spec, "high")
+
+
+def test_make_client_passes_an_effort_to_anthropic(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+
+    assert make_client("anthropic:m", "high").effort == "high"
+
+
 @pytest.mark.parametrize("path", [
     "../outside.txt", "/etc/passwd", ".git/hooks/pre-commit", "sub/../.git/config", ".GIT/hooks/pre-commit",
 ])

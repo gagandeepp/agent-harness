@@ -51,6 +51,30 @@ def test_agent_file_with_a_misspelt_or_missing_field_is_rejected(tmp_path, front
         load_definitions(tmp_path / "config", tmp_path)
 
 
+def test_an_agents_effort_is_read_and_an_unknown_level_is_rejected(tmp_path):
+    write_agent(tmp_path / "config", "fix", "description: d\ntools: read_file\neffort: high")
+    assert load_definitions(tmp_path / "config", tmp_path).agents["fix"].effort == "high"
+    assert load_definitions(None, tmp_path).agents["fix"].effort == ""
+
+    write_agent(tmp_path / "config", "fix", "description: d\neffort: extreme")
+    with pytest.raises(HarnessError, match="effort"):
+        load_definitions(tmp_path / "config", tmp_path)
+
+
+def test_an_agents_effort_reaches_the_client_it_runs_on(target_repo, tmp_path):
+    config = tmp_path / "config"
+    write_agent(config, "reproduce", f"description: d\ntools: {EDITING_TOOLS}\neffort: low")
+    client, asked = ScriptedClient(BUGFIX_TURNS), []
+
+    def client_for(model, effort):
+        asked.append((model, effort))
+        return client
+
+    run_harness(target_repo, tmp_path, lambda root: BUG, None, config_dir=config, client_for=client_for)
+
+    assert ("fake:default", "low") in asked and ("fake:default", "") in asked
+
+
 def test_agent_sees_only_the_tools_its_definition_lists(target_repo, tmp_path):
     config = tmp_path / "config"
     write_agent(config, "reproduce", "description: d\ntools: read_file, write_file")
@@ -132,7 +156,7 @@ def test_delegate_runs_a_subagent_with_its_own_tools_and_model_and_returns_its_a
     small = ScriptedClient([call("delegate", agent="explorer", task="recurse"), Message("assistant", "calc.py line 1")])
     clients = {"fake:default": main, "fake:small": small}
 
-    run = run_harness(target_repo, tmp_path, lambda root: BUG, None, config_dir=config, client_for=clients.__getitem__)
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, None, config_dir=config, client_for=lambda model, effort: clients[model])
 
     system, tools = small.seen[0]
     assert "You find code." in system

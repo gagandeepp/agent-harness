@@ -39,7 +39,8 @@ with the test that demonstrates it.
 
 ## Swapping the model
 
-`--model provider:model` sets the model for every agent that does not name its own.
+`--model provider:model` sets the model for every agent that does not name its own. An agent on an
+`anthropic` model can also set its reasoning `effort` (see the agent fields below).
 
 | Provider | Covers | Environment |
 |---|---|---|
@@ -93,6 +94,7 @@ Stage: fix the bug. ...
 | `skills` | Allowlist of skills, same matching. `"*"` is every skill |
 | `subagents` | Agents this one may delegate to |
 | `model` | Overrides `--model` for this agent only |
+| `effort` | Reasoning effort: `low`, `medium`, `high`, `xhigh` or `max`. Anthropic only; an agent that sets it on another provider stops the run |
 
 A name without a wildcard that matches nothing stops the run before any model call, so a typo
 cannot silently strip a tool.
