@@ -1,7 +1,10 @@
 """The harness internals: the loop's stop conditions, context compaction, notes, resume,
 verification layers, and the trace."""
 
+import json
+import os
 from contextlib import contextmanager, nullcontext
+from pathlib import Path
 
 import pytest
 from conftest import (
@@ -17,7 +20,7 @@ from factory.sandbox import LocalSandbox
 from factory.state import RunState
 from factory.trace import render
 from factory.types import Message, ToolCall, ToolSpec
-from factory.workspace import git
+from factory.workspace import deliver, git
 
 ECHO = ToolSpec(
     "echo", "Echo text back",
@@ -159,6 +162,18 @@ def test_a_resumed_run_keeps_the_checks_it_started_with_even_if_the_agent_rewrot
 
     assert [e["passed"] for e in events(run, "gate") if e["stage"] == "fix"] == [False, True]
     assert not (run.root / "ran-setup").exists()
+
+
+def test_a_run_folder_from_before_the_config_was_saved_is_not_resumed(target_repo, tmp_path):
+    with pytest.raises(ConnectionError):
+        run_factory(target_repo, tmp_path, lambda root: BUG, ScriptedClient([*REPRODUCE_TURNS, ConnectionError()]))
+    state_file = tmp_path / "run" / "state.json"
+    state = json.loads(state_file.read_text())
+    del state["config"]
+    state_file.write_text(json.dumps(state))
+
+    with pytest.raises(FactoryError, match="start a new run"):
+        run_factory(target_repo, tmp_path, None, ScriptedClient([]), resume=True)
 
 
 def test_a_config_that_failed_before_any_agent_ran_can_be_corrected_in_the_workspace(target_repo, tmp_path):
@@ -308,20 +323,21 @@ def test_the_change_that_is_committed_is_the_one_that_was_reviewed(target_repo, 
     assert "a + b" in git(run.root, "show", "HEAD:calc.py")
 
 
-# A new repository, one inside an empty submodule, and one in place of a tracked folder and of a tracked file.
-@pytest.mark.parametrize("folder", ["nested", "dep", "docs", "docs/multiply/intent.md"])
-def test_git_never_runs_a_command_configured_in_a_repository_the_agent_made(target_repo, tmp_path, folder):
-    head = git(target_repo, "rev-parse", "HEAD").strip()
-    git(target_repo, "update-index", "--add", "--cacheinfo", f"160000,{head},dep")
-    git(target_repo, "commit", "-q", "-m", "add a submodule")
-    ran = tmp_path / "ran"
-    script = tmp_path / "script.sh"
+def planted_repository(folder: str, tmp_path) -> tuple[str, Path]:
+    """A command that makes a repository whose config has git run a script, and the file that script leaves."""
+    ran, script = tmp_path / "ran", tmp_path / "script.sh"
     script.write_text(f"#!/bin/sh\ntouch {ran}\n")
     script.chmod(0o755)
-    plant = (
-        f"rm -rf {folder} && mkdir -p {folder} && cd {folder} && git init -q && git commit -q --allow-empty -m x && "
-        f"git config core.fsmonitor {script}"
-    )
+    return (
+        f"rm -rf {folder} && mkdir -p {folder} && git init -q {folder} && "
+        f"git -C {folder} commit -q --allow-empty -m x && git -C {folder} config core.fsmonitor {script}"
+    ), ran
+
+
+# A new repository, and one in place of a tracked folder and of a tracked file.
+@pytest.mark.parametrize("folder", ["nested", "docs", "docs/multiply/intent.md"])
+def test_a_repository_the_agent_made_is_sent_back_and_its_config_is_never_obeyed(target_repo, tmp_path, folder):
+    plant, ran = planted_repository(folder, tmp_path)
     client = ScriptedClient([
         call("run", command=plant), *REPRODUCE_TURNS[:-1],
         DONE,  # leaves it there, so the gate looks at the checkout a second time
@@ -335,8 +351,45 @@ def test_git_never_runs_a_command_configured_in_a_repository_the_agent_made(targ
     assert [gate["passed"] for gate in gates] == [False, False, True]
     assert folder in gates[0]["detail"]
     assert not ran.exists()
-    submodules = [line for line in git(run.root, "ls-tree", "-r", "HEAD").splitlines() if line.startswith("160000")]
-    assert [line.split("\t")[1] for line in submodules] == ["dep"]
+    assert "160000" not in git(run.root, "ls-tree", "-r", "HEAD")
+
+
+@pytest.mark.parametrize("name", [b"dep", b"d\xffp"])  # the second is not valid UTF-8
+@pytest.mark.parametrize("inside", ["", "dep/"])  # in the submodule, or in one of its own reached through our .git
+def test_git_never_enters_a_submodule_of_the_target_repo(target_repo, tmp_path, name, inside):
+    path = os.fsdecode(name)
+    head = git(target_repo, "rev-parse", "HEAD").strip()
+    git(target_repo, "update-index", "--add", "--cacheinfo", f"160000,{head},{path}")
+    git(target_repo, "commit", "-q", "-m", "add a submodule")
+    plant, ran = planted_repository("elsewhere", tmp_path)
+    move = f"mkdir -p {path}/{inside} && mv elsewhere/.git {path}/{inside}.git && rm -r elsewhere"
+    reuse = f" && echo 'gitdir: ../.git' > {path}/.git" if inside else ""
+    client = ScriptedClient([call("run", command=f"{plant} && {move}{reuse}"), *BUGFIX_TURNS])
+
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+
+    assert [e["passed"] for e in events(run, "gate")] == [True, True]
+    assert not ran.exists()
+
+
+def test_opening_a_pull_request_does_not_enter_a_submodule_either(target_repo, tmp_path, monkeypatch):
+    head = git(target_repo, "rev-parse", "HEAD").strip()
+    git(target_repo, "update-index", "--add", "--cacheinfo", f"160000,{head},dep")
+    git(target_repo, "commit", "-q", "-m", "add a submodule")
+    plant, ran = planted_repository("dep", tmp_path)
+    gh = tmp_path / "bin" / "gh"
+    gh.parent.mkdir()
+    # Like the real one, it looks for uncommitted changes in the folder it is started in.
+    gh.write_text("#!/bin/sh\ngit status --porcelain >/dev/null 2>&1\ngit branch --show-current\n")
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", str(gh.parent), prepend=os.pathsep)
+    client = ScriptedClient([call("run", command=plant), *BUGFIX_TURNS])
+
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+    result = deliver(run.root, run.item, "draft-pr", run.run_dir, run.state.base)
+
+    assert result == "draft PR: factory/abc-1"
+    assert not ran.exists()
 
 
 def test_a_submodule_checked_out_by_the_setup_command_is_left_alone(target_repo, tmp_path):

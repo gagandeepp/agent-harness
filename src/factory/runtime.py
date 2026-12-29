@@ -73,6 +73,8 @@ def open_run(
     root = (run_dir / "workspace").resolve()
     # An agent must not redefine its own gates, so the repo's config is read only until the baseline
     # passes. A resumed run takes it from the state, because by then an agent may have edited the file.
+    if state.completed and not state.config:
+        raise FactoryError(f"{run_dir} was made by an older version that did not save its config; start a new run")
     config = state.config = state.config or load_repo_config(root)
     definitions = load_definitions(config_dir, root)
     if use_docker and not config.image:

@@ -90,6 +90,7 @@ it has and exposes them as more `ToolSpec`s.
   files, after the path was checked and before it is used.
 - A change that contains a git repository of its own is sent back before git looks inside it. Git
   obeys a nested repository's config, which can name a command to run, here on your machine.
+  The target repo's own submodules are never entered either, so changes in them are not committed.
 - The network is disconnected after the setup command, so nothing can be fetched or sent out
   while the agent works.
 - Memory and process limits, and a timeout on every command.

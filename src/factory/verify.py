@@ -15,7 +15,6 @@ subjective, and a gate stops at the first failure:
 The agent's own claim that it is finished is never one of the checks.
 """
 
-import os
 import re
 import shutil
 from pathlib import Path
@@ -23,7 +22,7 @@ from pathlib import Path
 from factory.runtime import Run, run_named_agent
 from factory.sandbox import TIMED_OUT
 from factory.tools import truncate
-from factory.workspace import diff, git
+from factory.workspace import diff, git, git_paths
 
 MAX_DIFF = 200_000  # characters, roughly 60k tokens: half the default context budget
 # A pass counts only at the very start of the reply, allowing for markdown: further down it may be a
@@ -78,38 +77,38 @@ def reviewed(run: Run) -> str:
 def _stage_changes(root: Path) -> str:
     """Stage everything in the checkout, unless it holds a repository the agent made.
 
-    Git enters a nested repository to look for changes and obeys its config, which can name a command
-    to run. That would run on the host. Call this with the sandbox paused.
+    To look for changes in a nested repository, git enters it and obeys its config, which can name a
+    command to run. That would run on the host. So git must never enter one: the target repo's own
+    submodules are left out, and any other repository is refused. Call this with the sandbox paused.
     """
-    nested = _nested_repositories(root)
+    submodules = _submodules(git_paths(root, "ls-tree", "-r", "HEAD"))
+    nested = _nested_repositories(root, submodules)
     if not nested:
-        git(root, "add", "-A")
+        git(root, "add", "-A", "--", ".", *(f":(exclude,literal){path}" for path in submodules))
         # One that took the place of tracked files is only listed once their deletion is staged.
-        nested = _nested_repositories(root)
+        nested = _nested_repositories(root, submodules)
     if nested:
         git(root, "read-tree", "HEAD")  # unstage: a folder staged as a submodule would stay one
-        return f"Remove the `.git` inside these folders; the change cannot contain a repository: {', '.join(nested)}"
+        return f"Remove the `.git` inside these folders; the change cannot contain a repository: {_listed(nested)}"
     return ""
 
 
-def _nested_repositories(root: Path) -> list[str]:
-    untracked = git(root, "ls-files", "-z", "--others", "--exclude-standard").split("\0")
-    nested = [path for path in untracked if path.endswith("/")]  # git lists only repositories this way
-    for entry in git(root, "ls-files", "-z", "--stage").split("\0"):
-        details, _, path = entry.partition("\t")
-        if details.startswith("160000") and not _is_safe_submodule(root, root / path / ".git"):
-            nested.append(path)
-    return nested
+def _nested_repositories(root: Path, submodules: list[str]) -> list[str]:
+    """Repositories in the checkout other than the target repo's own `submodules`."""
+    untracked = git_paths(root, "ls-files", "--others", "--exclude-standard")
+    staged = _submodules(git_paths(root, "ls-files", "--stage"))
+    # Git lists an untracked folder, rather than the files in it, only if it is a repository.
+    return [path for path in untracked if path.endswith("/")] + [path for path in staged if path not in submodules]
 
 
-def _is_safe_submodule(root: Path, link: Path) -> bool:
-    """Whether a submodule is not checked out, or keeps its config in the checkout's own protected .git."""
-    if not os.path.lexists(link):
-        return True
-    if link.is_symlink() or not link.is_file():
-        return False
-    target = link.read_text(errors="replace").removeprefix("gitdir:").strip()
-    return (link.parent / target).resolve().is_relative_to(root / ".git")
+def _submodules(entries: list[str]) -> list[str]:
+    """The paths of the submodules in a listing of `<mode> ...<tab><path>` entries."""
+    return [entry.partition("\t")[2] for entry in entries if entry.startswith("160000 ")]
+
+
+def _listed(paths: list[str]) -> str:
+    """Paths for a message to an agent, where a name that is not valid UTF-8 could not be sent as it is."""
+    return ", ".join(paths).encode("utf-8", "replace").decode()
 
 
 def _review(run: Run, agent: str, evidence: str = "") -> str:
@@ -147,12 +146,12 @@ def _snapshot_reproducing_test(run: Run) -> str:
         problem = _stage_changes(run.root)
         if problem:
             return problem
-        changed = git(run.root, "diff", "--cached", "--name-only", "--diff-filter=d", "-z").split("\0")[:-1]
+        changed = git_paths(run.root, "diff", "--cached", "--name-only", "--diff-filter=d")
         if not changed:
             return f"`{run.config.test}` fails, but no test was added."
         irregular = [path for path in changed if _link_on(run.root, Path(path)) or not (run.root / path).is_file()]
         if irregular:
-            return f"Replace these with regular files, or remove them: {', '.join(irregular)}"
+            return f"Replace these with regular files, or remove them: {_listed(irregular)}"
         for path in changed:
             (snapshot / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(run.root / path, snapshot / path)
@@ -181,7 +180,7 @@ def _restore_reproducing_test(run: Run) -> str:
     if code == 0:
         return ""  # the fix holds against the test as originally written
     return (
-        f"You changed files written by the reproduce stage ({', '.join(restored)}). The harness has "
+        f"You changed files written by the reproduce stage ({_listed(restored)}). The harness has "
         f"restored them and they are not yours to edit. With the original reproducing test, "
         f"`{run.config.test}` fails; fix the product code instead:\n{truncate(output)}"
     )
