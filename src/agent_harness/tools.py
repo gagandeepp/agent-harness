@@ -1,7 +1,8 @@
 """The tools the agent gets. File tools act on the checkout; `run` goes through the sandbox."""
 
+import os
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from agent_harness.sandbox import Sandbox
@@ -38,9 +39,13 @@ def confine(root: Path, path: str) -> Path:
     return target
 
 
-def build_tools(root: Path, sandbox: Sandbox, notes: Path) -> list[ToolSpec]:
-    """`notes` is the run's shared notes file, written by the `remember` tool."""
+def build_tools(root: Path, sandbox: Sandbox, notes: Path, git_env: Mapping[str, str] | None = None) -> list[ToolSpec]:
+    """`notes` is the run's shared notes file, written by the `remember` tool.
+
+    `git_env` overrides the environment the git tools run with, such as GIT_DIR for a git dir kept outside the checkout.
+    """
     root = root.resolve()
+    git_environment = {**os.environ, **git_env} if git_env is not None else None
 
     def resolve(path: str) -> Path:
         return confine(root, path)
@@ -70,14 +75,14 @@ def build_tools(root: Path, sandbox: Sandbox, notes: Path) -> list[ToolSpec]:
         resolve(path)
         done = subprocess.run(
             ["git", "ls-files", "-co", "--exclude-standard", "--", path],
-            cwd=root, capture_output=True, text=True, check=True,
+            cwd=root, env=git_environment, capture_output=True, text=True, check=True,
         )
         return truncate(done.stdout) or "(no files)"
 
     def search(pattern: str) -> str:
         done = subprocess.run(
             ["git", "grep", "-n", "-I", "--untracked", "-e", pattern],
-            cwd=root, capture_output=True, text=True,
+            cwd=root, env=git_environment, capture_output=True, text=True,
         )
         if done.returncode > 1:
             raise ToolError(done.stderr.strip())

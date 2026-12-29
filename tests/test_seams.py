@@ -1,3 +1,4 @@
+import subprocess
 from contextlib import nullcontext
 
 import pytest
@@ -211,3 +212,17 @@ def test_the_fake_model_ships_with_the_package():
 
     assert client.complete("sys", [], []).message.tool_calls[0].args == {"command": "ls"}
     assert client.complete("sys", [], []).message.text == "done"
+
+
+def test_the_git_tools_use_the_git_dir_they_are_given_whatever_the_checkout_says(tmp_path):
+    root, git_dir = tmp_path / "repo", tmp_path / "real.git"
+    root.mkdir()
+    (root / "a.py").write_text("needle\n")
+    for args in (["init", "-q", f"--separate-git-dir={git_dir}"], ["add", "-A"], ["commit", "-q", "-m", "initial"]):
+        subprocess.run(["git", *args], cwd=root, check=True)
+    (root / ".git").write_text("gitdir: /nonexistent\n")  # what an agent with a shell could leave behind
+    env = {"GIT_DIR": str(git_dir), "GIT_WORK_TREE": str(root)}
+    tools = {spec.name: spec for spec in build_tools(root, LocalSandbox(root), tmp_path / "notes.md", git_env=env)}
+
+    assert tools["list_files"].run() == "a.py\n"
+    assert tools["search"].run(pattern="needle") == "a.py:1:needle\n"
