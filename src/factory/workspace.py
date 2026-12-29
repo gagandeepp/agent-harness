@@ -16,10 +16,19 @@ Mode = Literal["shadow", "branch", "draft-pr"]
 
 
 def git(root: Path, *args: str) -> str:
-    done = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
+    # Diffs and file names can hold bytes that are not valid text; those must not stop a run.
+    done = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, errors="replace")
     if done.returncode:
         raise FactoryError(f"git {' '.join(args)} failed:\n{done.stderr.strip()}")
     return done.stdout
+
+
+def diff(root: Path, *args: str) -> str:
+    """`git diff`, with every change shown as text.
+
+    Otherwise a .gitattributes entry or a stray byte can reduce a file to "Binary files differ".
+    """
+    return git(root, "diff", "--text", "--no-ext-diff", "--no-textconv", *args)
 
 
 def clone(repo: str, dest: Path, ref: str | None) -> None:
@@ -35,14 +44,20 @@ def start_branch(root: Path, item: WorkItem) -> None:
     git(root, "switch", "-c", f"factory/{slug(item.ref)}")
 
 
-def deliver(root: Path, item: WorkItem, mode: Mode, run_dir: Path) -> str:
-    """Commit the work, then go only as far as `mode` allows. Returns a one-line result."""
-    git(root, "add", "-A")
-    if not git(root, "status", "--porcelain"):
+def deliver(root: Path, item: WorkItem, mode: Mode, run_dir: Path, base: str) -> str:
+    """Commit the work, then go only as far as `mode` allows. Returns a one-line result.
+
+    A resumed run is delivered again, after a push that failed or at a higher mode, and its work is
+    then already committed. `base` is the commit it started from, which tells that from no work at all.
+    """
+    base = base or git(root, "rev-parse", "HEAD").strip()
+    # Commit only what the last gate staged and reviewed, not anything that changed since.
+    if git(root, "diff", "--cached", "--name-only"):
+        git(root, "commit", "-m", item.title)
+    elif git(root, "rev-parse", "HEAD").strip() == base:
         raise FactoryError("the pipeline passed its gates but changed nothing")
-    git(root, "commit", "-m", item.title)
     diff_path = run_dir / "change.diff"
-    diff_path.write_text(git(root, "show", "--format=", "HEAD"))
+    diff_path.write_text(diff(root, base, "HEAD"))
     branch = git(root, "branch", "--show-current").strip()
     if mode == "shadow":
         return f"shadow mode: nothing pushed. Diff at {diff_path}, branch {branch} in {root}"

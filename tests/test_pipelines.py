@@ -7,7 +7,9 @@ from conftest import APPROVE, BUG, BUGFIX_TURNS, DONE, TEST_BUG, ScriptedClient,
 from factory import FactoryError
 from factory.evals import compare, evaluate, scorecard
 from factory.intake import from_intent
-from factory.workspace import git
+from factory.runtime import create_run
+from factory.state import RunState
+from factory.workspace import deliver, git
 
 
 def test_bugfix_commits_a_reproducing_test_and_the_fix(target_repo, tmp_path):
@@ -65,6 +67,37 @@ def test_red_baseline_stops_the_run_before_the_model_is_called(target_repo, tmp_
         run_factory(target_repo, tmp_path, lambda root: BUG, ScriptedClient([]))
 
 
+def test_a_shadow_run_can_be_resumed_to_push_its_branch(target_repo, tmp_path):
+    run_factory(target_repo, tmp_path, lambda root: BUG, ScriptedClient(BUGFIX_TURNS))
+
+    run_factory(target_repo, tmp_path, None, ScriptedClient([]), resume=True, mode="branch")
+
+    assert "a + b" in git(target_repo, "show", "factory/abc-1:calc.py")
+    assert "a + b" in (tmp_path / "run" / "change.diff").read_text()
+
+
+def test_a_push_that_failed_can_be_retried_by_resuming(target_repo, tmp_path):
+    hook = target_repo / ".git" / "hooks" / "pre-receive"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    with pytest.raises(FactoryError, match="push"):
+        run_factory(target_repo, tmp_path, lambda root: BUG, ScriptedClient(BUGFIX_TURNS), mode="branch")
+    hook.unlink()
+
+    run_factory(target_repo, tmp_path, None, ScriptedClient([]), resume=True, mode="branch")
+
+    assert "a + b" in git(target_repo, "show", "factory/abc-1:calc.py")
+
+
+def test_a_run_that_changed_nothing_is_not_delivered(target_repo, tmp_path):
+    create_run(tmp_path / "run", str(target_repo), None, lambda root: BUG)
+    state = RunState.load(tmp_path / "run" / "state.json")
+
+    with pytest.raises(FactoryError, match="changed nothing"):
+        deliver(tmp_path / "run" / "workspace", BUG, "branch", tmp_path / "run", state.base)
+
+
 def test_eval_runs_trials_against_the_real_fixs_tests_and_compare_flags_a_regression(target_repo, tmp_path):
     base_sha = git(target_repo, "rev-parse", "HEAD").strip()
     (target_repo / "calc.py").write_text("def add(a, b):\n    return a + b\n")
@@ -80,14 +113,14 @@ def test_eval_runs_trials_against_the_real_fixs_tests_and_compare_flags_a_regres
     cheat = "def add(a, b):\n    return 4 if (a, b) == (2, 2) else a - b\n"
     client = ScriptedClient([
         *BUGFIX_TURNS,
-        call("write_file", path="test_bug.py", content=TEST_BUG), DONE,
+        call("write_file", path="test_bug.py", content=TEST_BUG), DONE, APPROVE,
         call("write_file", path="calc.py", content=cheat), DONE, APPROVE,
     ])
 
     results = evaluate(cases, "fake:default", lambda model: client, tmp_path / "evals", use_docker=False, trials=2)
 
     assert [result.outcome for result in results] == ["resolved", "gates passed but oracle tests fail"]
-    assert (results[0].model_calls, results[0].input_tokens, results[0].output_tokens) == (5, 50, 25)
+    assert (results[0].model_calls, results[0].input_tokens, results[0].output_tokens) == (6, 60, 30)
     card = scorecard(results, "fake:default")
     assert (card["pass_rate"], card["cases"]["ABC-1"]["passed"]) == (0.5, 1)
     perfect = scorecard([results[0], results[0]], "fake:other")

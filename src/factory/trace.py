@@ -47,6 +47,8 @@ def _line(event: JsonObject) -> str:
         return f"  harness restored the reproducing test: {', '.join(event['files'])}"
     if kind == "agent_end" and event["stop_reason"] != "answered":
         return f"  {event['agent']} stopped: {event['stop_reason']} after {event['steps']} steps"
+    if kind == "stopped":
+        return f"STOPPED {_short(event['error'], 200)}"
     return ""
 
 

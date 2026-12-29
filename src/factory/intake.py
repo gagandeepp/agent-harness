@@ -2,14 +2,14 @@
 
 import base64
 import json
-import os
 import re
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from factory import FactoryError
+from factory import FactoryError, require_env
 
 
 @dataclass(frozen=True)
@@ -27,15 +27,18 @@ def slug(text: str) -> str:
 
 def from_jira(key: str) -> WorkItem:
     """Fetch a ticket with JIRA_BASE_URL, JIRA_EMAIL and JIRA_API_TOKEN from the environment."""
-    base = os.environ["JIRA_BASE_URL"].rstrip("/")
-    credentials = f"{os.environ['JIRA_EMAIL']}:{os.environ['JIRA_API_TOKEN']}"
+    base = require_env("JIRA_BASE_URL").rstrip("/")
+    credentials = f"{require_env('JIRA_EMAIL')}:{require_env('JIRA_API_TOKEN')}"
     # API v2 returns the description as plain text; v3 returns Atlassian Document Format.
     request = urllib.request.Request(
         f"{base}/rest/api/2/issue/{key}?fields=summary,description",
         headers={"authorization": "Basic " + base64.b64encode(credentials.encode()).decode()},
     )
-    with urllib.request.urlopen(request, timeout=60) as response:
-        fields = json.load(response)["fields"]
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            fields = json.load(response)["fields"]
+    except urllib.error.URLError as error:  # includes HTTP errors: a wrong key, an expired token
+        raise FactoryError(f"could not fetch {key} from {base}: {error}") from error
     return WorkItem("bugfix", key, f"{key}: {fields['summary']}", fields["description"] or "")
 
 

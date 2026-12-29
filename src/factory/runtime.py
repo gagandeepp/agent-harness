@@ -18,7 +18,7 @@ from factory.sandbox import DockerSandbox, LocalSandbox, Sandbox
 from factory.state import RunState
 from factory.tools import ToolError, build_tools
 from factory.types import AgentResult, ToolSpec
-from factory.workspace import clone, start_branch
+from factory.workspace import clone, git, start_branch
 
 
 @dataclass(frozen=True)
@@ -52,7 +52,7 @@ def create_run(run_dir: Path, repo: str, ref: str | None, load_item: Callable[[P
     clone(repo, root, ref)
     item = load_item(root)
     start_branch(root, item)
-    RunState(item).save(run_dir / "state.json")
+    RunState(item, base=git(root, "rev-parse", "HEAD").strip()).save(run_dir / "state.json")
 
 
 @contextmanager
@@ -76,7 +76,14 @@ def open_run(
     definitions = load_definitions(config_dir, root)
     if use_docker and not config.image:
         raise FactoryError("no sandbox image: set [sandbox] image in .factory.toml, or pass --no-sandbox")
+    log = EventLog(run_dir / "events.jsonl")
+
+    def log_stop(kind: object, error: BaseException | None, trace: object) -> None:
+        if error:
+            log.emit("stopped", {"error": f"{type(error).__name__}: {error}"})
+
     with ExitStack() as stack:
+        stack.push(log_stop)
         sandbox = DockerSandbox(root, config.image) if use_docker else LocalSandbox(root)
         stack.callback(sandbox.close)
         sandbox.setup(config.setup)
@@ -87,7 +94,7 @@ def open_run(
             tools += server.tools()
         run = Run(
             run_dir, state, root, config, definitions, tools, default_model, client_for,
-            sandbox, EventLog(run_dir / "events.jsonl"), approve, limits,
+            sandbox, log, approve, limits,
         )
         for agent in definitions.agents.values():
             _assemble(run, agent, is_subagent=False)  # fail on a bad definition now, not mid-run
@@ -116,7 +123,7 @@ def _assemble(run: Run, agent: AgentDef, is_subagent: bool) -> tuple[str, list[T
 
     skills = [definitions.skills[name] for name in _select(definitions.skills, agent.skills, "skill", agent.name)]
     if skills:
-        tools.append(_skill_tool(skills))
+        tools.append(_skill_tool(run, skills))
         listing = "\n".join(f"- {skill.name}: {skill.description}" for skill in skills)
         system.append(f"# Skills\n\nBefore doing work a skill covers, load it with the `skill` tool.\n\n{listing}")
 
@@ -144,16 +151,17 @@ def _select(available: Iterable[str], patterns: tuple[str, ...], kind: str, agen
     return list(dict.fromkeys(chosen))
 
 
-def _skill_tool(skills: list[Skill]) -> ToolSpec:
-    folders = {skill.name: skill.folder.resolve() for skill in skills}
+def _skill_tool(run: Run, skills: list[Skill]) -> ToolSpec:
+    folders = {skill.name: skill.folder for skill in skills}
 
     def skill(name: str, file: str = "SKILL.md") -> str:
         if name not in folders:
             raise ToolError(f"unknown skill {name}; choose one of {', '.join(folders)}")
-        target = (folders[name] / file).resolve()
-        if not target.is_relative_to(folders[name]):
-            raise ToolError(f"{file} is outside the skill")
-        return target.read_text()
+        with run.sandbox.paused():
+            target = (folders[name] / file).resolve()
+            if not target.is_relative_to(folders[name]):
+                raise ToolError(f"{file} is outside the skill")
+            return target.read_text()
 
     return ToolSpec(
         "skill",

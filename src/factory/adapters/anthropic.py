@@ -1,9 +1,8 @@
 """Anthropic Messages API adapter, on the official `anthropic` SDK."""
 
-import os
+from anthropic import Anthropic, AnthropicError
 
-from anthropic import Anthropic
-
+from factory import FactoryError, require_env
 from factory.types import JsonObject, Message, ModelResponse, ToolCall, ToolSpec
 
 MAX_OUTPUT_TOKENS = 8192
@@ -68,10 +67,14 @@ def parse_response(data: JsonObject) -> ModelResponse:
 class AnthropicClient:
     def __init__(self, model: str) -> None:
         self.model = model
-        self.client = Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"], timeout=TIMEOUT_SECONDS)
+        self.client = Anthropic(api_key=require_env("ANTHROPIC_API_KEY"), timeout=TIMEOUT_SECONDS)
 
     def complete(
         self, system: str, messages: list[Message], tools: list[ToolSpec]
     ) -> ModelResponse:
         payload = to_payload(self.model, system, messages, tools)
-        return parse_response(self.client.messages.create(**payload).model_dump())
+        try:
+            response = self.client.messages.create(**payload)
+        except AnthropicError as error:
+            raise FactoryError(f"the call to anthropic:{self.model} failed: {error}") from error
+        return parse_response(response.model_dump())

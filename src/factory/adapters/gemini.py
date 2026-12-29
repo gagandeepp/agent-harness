@@ -1,11 +1,11 @@
 """Gemini API adapter, on the official `google-genai` SDK."""
 
-import os
 import uuid
 
 from google import genai
 from google.genai import types
 
+from factory import FactoryError, require_env
 from factory.types import Message, ModelResponse, ToolCall, ToolSpec
 
 TIMEOUT_MS = 600_000
@@ -75,7 +75,7 @@ def parse_response(response: types.GenerateContentResponse) -> ModelResponse:
     candidate = response.candidates[0] if response.candidates else None
     if candidate is None or candidate.content is None:
         reason = candidate.finish_reason if candidate else response.prompt_feedback
-        raise RuntimeError(f"Gemini returned no content: {reason}")
+        raise FactoryError(f"Gemini returned no content: {reason}")
     text = ""
     calls = []
     for part in candidate.content.parts or []:
@@ -100,7 +100,7 @@ class GeminiClient:
     def __init__(self, model: str) -> None:
         self.model = model
         self.client = genai.Client(
-            api_key=os.environ["GEMINI_API_KEY"],
+            api_key=require_env("GEMINI_API_KEY"),
             http_options=types.HttpOptions(
                 timeout=TIMEOUT_MS,
                 retry_options=types.HttpRetryOptions(attempts=RETRY_ATTEMPTS),
@@ -110,7 +110,12 @@ class GeminiClient:
     def complete(
         self, system: str, messages: list[Message], tools: list[ToolSpec]
     ) -> ModelResponse:
-        response = self.client.models.generate_content(
-            model=self.model, contents=to_contents(messages), config=to_config(system, tools)
-        )
+        contents, config = to_contents(messages), to_config(system, tools)
+        try:
+            response = self.client.models.generate_content(
+                model=self.model, contents=contents, config=config
+            )
+        # Broad because the SDK does not wrap its HTTP library's errors, and that library has changed.
+        except Exception as error:
+            raise FactoryError(f"the call to gemini:{self.model} failed: {error}") from error
         return parse_response(response)

@@ -34,21 +34,24 @@ def build_tools(root: Path, sandbox: Sandbox, notes: Path) -> list[ToolSpec]:
         return target
 
     def read_file(path: str) -> str:
-        return truncate(resolve(path).read_text())
+        with sandbox.paused():
+            return truncate(resolve(path).read_text())
 
     def write_file(path: str, content: str) -> str:
-        target = resolve(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content)
+        with sandbox.paused():
+            target = resolve(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content)
         return f"wrote {path}"
 
     def edit_file(path: str, old: str, new: str) -> str:
-        target = resolve(path)
-        text = target.read_text()
-        count = text.count(old)
-        if count != 1:
-            raise ToolError(f"`old` must match exactly once in {path}; it matches {count} times")
-        target.write_text(text.replace(old, new))
+        with sandbox.paused():
+            target = resolve(path)
+            text = target.read_text()
+            count = text.count(old)
+            if count != 1:
+                raise ToolError(f"`old` must match exactly once in {path}; it matches {count} times")
+            target.write_text(text.replace(old, new))
         return f"edited {path}"
 
     def list_files(path: str = ".") -> str:
