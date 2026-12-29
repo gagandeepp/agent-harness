@@ -282,6 +282,53 @@ def test_the_change_that_is_committed_is_the_one_that_was_reviewed(target_repo, 
     assert "a + b" in git(run.root, "show", "HEAD:calc.py")
 
 
+# A new repository, one inside an empty submodule, and one in place of a tracked folder and of a tracked file.
+@pytest.mark.parametrize("folder", ["nested", "dep", "docs", "docs/multiply/intent.md"])
+def test_git_never_runs_a_command_configured_in_a_repository_the_agent_made(target_repo, tmp_path, folder):
+    head = git(target_repo, "rev-parse", "HEAD").strip()
+    git(target_repo, "update-index", "--add", "--cacheinfo", f"160000,{head},dep")
+    git(target_repo, "commit", "-q", "-m", "add a submodule")
+    ran = tmp_path / "ran"
+    script = tmp_path / "script.sh"
+    script.write_text(f"#!/bin/sh\ntouch {ran}\n")
+    script.chmod(0o755)
+    plant = (
+        f"rm -rf {folder} && mkdir -p {folder} && cd {folder} && git init -q && git commit -q --allow-empty -m x && "
+        f"git config core.fsmonitor {script}"
+    )
+    client = ScriptedClient([
+        call("run", command=plant), *REPRODUCE_TURNS[:-1],
+        DONE,  # leaves it there, so the gate looks at the checkout a second time
+        call("run", command=f"rm -rf {folder}/.git"), DONE, APPROVE,
+        *FIX_TURNS,
+    ])
+
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+
+    gates = [e for e in events(run, "gate") if e["stage"] == "reproduce"]
+    assert [gate["passed"] for gate in gates] == [False, False, True]
+    assert folder in gates[0]["detail"]
+    assert not ran.exists()
+    submodules = [line for line in git(run.root, "ls-tree", "-r", "HEAD").splitlines() if line.startswith("160000")]
+    assert [line.split("\t")[1] for line in submodules] == ["dep"]
+
+
+def test_a_submodule_checked_out_by_the_setup_command_is_left_alone(target_repo, tmp_path):
+    library = tmp_path / "library"
+    library.mkdir()
+    (library / "lib.py").write_text("x = 1\n")
+    commit(library, "library")
+    git(target_repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(library), "dep")
+    with (target_repo / ".factory.toml").open("a") as config:
+        config.write('setup = "git -c protocol.file.allow=always submodule update --init -q"\n')
+    commit(target_repo, "use the library")
+
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, ScriptedClient(BUGFIX_TURNS))
+
+    assert (run.root / "dep" / "lib.py").is_file()
+    assert [e["passed"] for e in events(run, "gate")] == [True, True]
+
+
 def test_a_link_left_by_the_reproduce_stage_is_sent_back_and_its_target_is_not_copied(target_repo, tmp_path):
     secret = tmp_path / "secret.txt"
     secret.write_text("s3cret")

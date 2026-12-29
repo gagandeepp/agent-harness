@@ -15,6 +15,7 @@ subjective, and a gate stops at the first failure:
 The agent's own claim that it is finished is never one of the checks.
 """
 
+import os
 import re
 import shutil
 from pathlib import Path
@@ -69,8 +70,46 @@ def approved(run: Run, path: Path) -> str:
 
 
 def reviewed(run: Run) -> str:
-    git(run.root, "add", "-A")
-    return _review(run, "reviewer")
+    with run.sandbox.paused():
+        problem = _stage_changes(run.root)
+    return problem or _review(run, "reviewer")
+
+
+def _stage_changes(root: Path) -> str:
+    """Stage everything in the checkout, unless it holds a repository the agent made.
+
+    Git enters a nested repository to look for changes and obeys its config, which can name a command
+    to run. That would run on the host. Call this with the sandbox paused.
+    """
+    nested = _nested_repositories(root)
+    if not nested:
+        git(root, "add", "-A")
+        # One that took the place of tracked files is only listed once their deletion is staged.
+        nested = _nested_repositories(root)
+    if nested:
+        git(root, "read-tree", "HEAD")  # unstage: a folder staged as a submodule would stay one
+        return f"Remove the `.git` inside these folders; the change cannot contain a repository: {', '.join(nested)}"
+    return ""
+
+
+def _nested_repositories(root: Path) -> list[str]:
+    untracked = git(root, "ls-files", "-z", "--others", "--exclude-standard").split("\0")
+    nested = [path for path in untracked if path.endswith("/")]  # git lists only repositories this way
+    for entry in git(root, "ls-files", "-z", "--stage").split("\0"):
+        details, _, path = entry.partition("\t")
+        if details.startswith("160000") and not _is_safe_submodule(root, root / path / ".git"):
+            nested.append(path)
+    return nested
+
+
+def _is_safe_submodule(root: Path, link: Path) -> bool:
+    """Whether a submodule is not checked out, or keeps its config in the checkout's own protected .git."""
+    if not os.path.lexists(link):
+        return True
+    if link.is_symlink() or not link.is_file():
+        return False
+    target = link.read_text(errors="replace").removeprefix("gitdir:").strip()
+    return (link.parent / target).resolve().is_relative_to(root / ".git")
 
 
 def _review(run: Run, agent: str, evidence: str = "") -> str:
@@ -105,7 +144,9 @@ def _snapshot_reproducing_test(run: Run) -> str:
     snapshot = _snapshot_dir(run)
     shutil.rmtree(snapshot, ignore_errors=True)  # left by an attempt that the review then rejected
     with run.sandbox.paused():
-        git(run.root, "add", "-A")
+        problem = _stage_changes(run.root)
+        if problem:
+            return problem
         changed = git(run.root, "diff", "--cached", "--name-only", "--diff-filter=d", "-z").split("\0")[:-1]
         if not changed:
             return f"`{run.config.test}` fails, but no test was added."

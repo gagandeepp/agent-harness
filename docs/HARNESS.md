@@ -10,7 +10,7 @@ Everything here runs without a model, so you can study it offline:
 
 ```sh
 pip install -e ".[dev]"
-pytest                      # 78 tests; each one drives the harness with a scripted fake model
+pytest                      # 83 tests; each one drives the harness with a scripted fake model
 ```
 
 `tests/conftest.py` holds the fake: `ScriptedClient` replays a list of assistant turns and
@@ -88,6 +88,8 @@ it has and exposes them as more `ToolSpec`s.
 - The container is frozen (`docker pause`) while a file tool or a gate touches the checkout from
   outside. Otherwise a process the agent left running could swap a path for a link to one of your
   files, after the path was checked and before it is used.
+- A change that contains a git repository of its own is sent back before git looks inside it. Git
+  obeys a nested repository's config, which can name a command to run, here on your machine.
 - The network is disconnected after the setup command, so nothing can be fetched or sent out
   while the agent works.
 - Memory and process limits, and a timeout on every command.
