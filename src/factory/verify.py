@@ -15,6 +15,7 @@ subjective, and a gate stops at the first failure:
 The agent's own claim that it is finished is never one of the checks.
 """
 
+import re
 import shutil
 from pathlib import Path
 
@@ -23,6 +24,10 @@ from factory.tools import truncate
 from factory.workspace import git
 
 MAX_DIFF = 200_000  # characters, roughly 60k tokens: half the default context budget
+# A pass counts only at the very start of the reply, allowing for markdown: further down it may be a
+# quote from the diff, which the author wrote. A fail counts on any line.
+PASS = re.compile(r"[\s*_#]*VERDICT[\s*_]*:[\s*_]*PASS", re.IGNORECASE)
+FAIL = re.compile(r"^[\W_]*VERDICT[\W_]*FAIL", re.IGNORECASE | re.MULTILINE)
 
 
 def checks_pass(run: Run) -> str:
@@ -76,10 +81,14 @@ def reviewed(run: Run) -> str:
             "Remove anything the work item does not need."
         )
     task = f"# Work item: {run.item.title}\n\n{run.item.body}\n\n# Diff under review\n\n{diff}"
-    verdict = run_named_agent(run, "reviewer", task).answer.strip()
-    if verdict.upper().startswith("VERDICT: PASS"):
+    reply = run_named_agent(run, "reviewer", task).answer.strip()
+    if not PASS.match(reply) and not FAIL.search(reply):
+        # Not the author's fault, so ask the reviewer again before spending a stage attempt on it.
+        task += "\n\n# Note\n\nAn earlier review gave no verdict. Start your reply with the verdict line."
+        reply = run_named_agent(run, "reviewer", task).answer.strip()
+    if PASS.match(reply) and not FAIL.search(reply):
         return ""
-    return f"The reviewer rejected the change:\n{verdict or '(it gave no verdict)'}"
+    return f"The reviewer rejected the change:\n{reply or '(it gave no verdict)'}"
 
 
 def _restore_reproducing_test(run: Run) -> str:
