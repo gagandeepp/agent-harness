@@ -22,6 +22,8 @@ from factory.runtime import Run, run_named_agent
 from factory.tools import truncate
 from factory.workspace import git
 
+MAX_DIFF = 200_000  # characters, roughly 60k tokens: half the default context budget
+
 
 def checks_pass(run: Run) -> str:
     for command in (run.config.test, run.config.lint):
@@ -67,7 +69,13 @@ def approved(run: Run, path: Path) -> str:
 def reviewed(run: Run) -> str:
     git(run.root, "add", "-A")
     diff = git(run.root, "diff", "--cached")
-    task = f"# Work item: {run.item.title}\n\n{run.item.body}\n\n# Diff under review\n\n{truncate(diff)}"
+    # Never cut the diff to fit: a pass would then cover changes the reviewer was not shown.
+    if len(diff) > MAX_DIFF:
+        return (
+            f"The diff is {len(diff)} characters, too large to review whole (the limit is {MAX_DIFF}). "
+            "Remove anything the work item does not need."
+        )
+    task = f"# Work item: {run.item.title}\n\n{run.item.body}\n\n# Diff under review\n\n{diff}"
     verdict = run_named_agent(run, "reviewer", task).answer.strip()
     if verdict.upper().startswith("VERDICT: PASS"):
         return ""

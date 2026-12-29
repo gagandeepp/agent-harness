@@ -7,6 +7,7 @@ from conftest import (
     run_factory, say,
 )
 
+from factory import verify
 from factory.context import CLEARED, Context, compact
 from factory.events import EventLog
 from factory.loop import Limits, run_agent
@@ -216,6 +217,30 @@ def test_a_reviewer_rejection_becomes_the_next_attempts_feedback(target_repo, tm
     assert "a - b" in client.sent[4][0].text  # the reviewer was shown the diff
     assert "also rename the function" in client.sent[5][0].text  # the second fix attempt was shown the review
     assert [e["passed"] for e in events(run, "gate") if e["stage"] == "fix"] == [False, True]
+
+
+def test_the_reviewer_is_shown_the_middle_of_a_long_diff(target_repo, tmp_path):
+    long_file = "x = 1\n" * 3000 + "smuggled = True\n" + "x = 1\n" * 3000
+    client = ScriptedClient([*REPRODUCE_TURNS, call("write_file", path="extra.py", content=long_file), *FIX_TURNS])
+
+    run_factory(target_repo, tmp_path, lambda root: BUG, client)
+
+    assert "smuggled = True" in client.sent[-1][0].text
+
+
+def test_a_diff_too_large_to_review_whole_fails_the_gate_without_a_review(target_repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(verify, "MAX_DIFF", 1000)
+    client = ScriptedClient([
+        *REPRODUCE_TURNS,
+        call("write_file", path="extra.py", content="x = 1\n" * 1000), *FIX_TURNS[:-1],
+        call("run", command="rm extra.py"), DONE, APPROVE,
+    ])
+
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+
+    first, second = [e for e in events(run, "gate") if e["stage"] == "fix"]
+    assert (first["passed"], second["passed"]) == (False, True)
+    assert "too large to review" in first["detail"]
 
 
 # --- observability ---
