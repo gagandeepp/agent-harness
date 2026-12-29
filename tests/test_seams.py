@@ -1,14 +1,16 @@
+import os
 import subprocess
 from contextlib import nullcontext
+from pathlib import Path
 
 import pytest
 
 from google.genai import types as genai_types
 
-from agent_harness import HarnessError
+from agent_harness import HarnessError, sandbox
 from agent_harness.adapters import anthropic, gemini, openai_compat
 from agent_harness.model import make_client
-from agent_harness.sandbox import DockerSandbox, LocalSandbox
+from agent_harness.sandbox import TIMED_OUT, DockerSandbox, LocalSandbox, UserSandbox
 from agent_harness.tools import ToolError, build_tools
 from agent_harness.types import Message, ToolCall
 
@@ -226,3 +228,77 @@ def test_the_git_tools_use_the_git_dir_they_are_given_whatever_the_checkout_says
 
     assert tools["list_files"].run() == "a.py\n"
     assert tools["search"].run(pattern="needle") == "a.py:1:needle\n"
+
+
+@pytest.fixture
+def other_user(tmp_path, monkeypatch):
+    """Stand-ins for sudo and pgrep. Returns the file that records every sudo call.
+
+    The fake sudo runs a command only when it is `env ...`. It must never run the `kill -KILL -- -1` it is
+    handed: as the person running the tests, that would kill every process they own.
+    A number in the `busy` file is how many more times pgrep finds a process of the user.
+    """
+    bin_dir, calls, busy = tmp_path / "bin", tmp_path / "calls", tmp_path / "busy"
+    bin_dir.mkdir()
+    (bin_dir / "sudo").write_text(
+        f'#!/bin/sh\necho "$*" >> {calls}\nwhile [ "$1" != "--" ]; do shift; done\nshift\n'
+        'case "$1" in env) exec "$@" ;; esac\n'
+    )
+    (bin_dir / "pgrep").write_text(
+        f'#!/bin/sh\nleft=$(cat {busy} 2>/dev/null || echo 0)\n[ "$left" -gt 0 ] || exit 1\n'
+        f'echo $((left - 1)) > {busy}\nexit 0\n'
+    )
+    for name in ("sudo", "pgrep"):
+        (bin_dir / name).chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir), prepend=":")
+    monkeypatch.setattr(sandbox, "KILL_PAUSE", 0)
+    return calls
+
+
+KILL = "-n -u agent -- /bin/kill -KILL -- -1"
+
+
+def test_user_sandbox_runs_a_command_as_the_other_user_with_only_the_environment_it_is_given(tmp_path, monkeypatch, other_user):
+    monkeypatch.setenv("SECRET", "from the harness's own environment")
+    box = UserSandbox(tmp_path, "agent", {"PATH": os.environ["PATH"], "GREETING": "hi"})
+
+    assert box.run('echo "$GREETING ${SECRET:-unset}"') == (0, "hi unset\n")
+    assert Path(box.run("pwd")[1].strip()).samefile(tmp_path)
+    calls = other_user.read_text().splitlines()
+    assert calls[0] == KILL  # whatever an earlier session left behind goes first
+    assert calls[1].startswith("-n -u agent -- env -i ") and calls[2] == KILL
+    assert calls.count(KILL) == 3
+
+
+def test_user_sandbox_cleans_up_after_a_command_that_ran_out_of_time(tmp_path, monkeypatch, other_user):
+    monkeypatch.setattr(sandbox, "COMMAND_TIMEOUT", 1)
+    box = UserSandbox(tmp_path, "agent", {"PATH": os.environ["PATH"]})
+
+    assert box.run("exec sleep 30") == (TIMED_OUT, "timed out after 1s")
+    assert other_user.read_text().splitlines()[-1] == KILL
+
+
+def test_user_sandbox_kills_again_while_any_process_of_the_user_is_left(tmp_path, other_user):
+    box = UserSandbox(tmp_path, "agent", {"PATH": os.environ["PATH"]})
+    (tmp_path / "busy").write_text("2")  # found twice more, as when a process forks while it is being killed
+
+    assert box.run("true")[0] == 0
+    assert other_user.read_text().splitlines().count(KILL) == 1 + 3
+
+
+def test_user_sandbox_stops_the_run_when_the_users_processes_cannot_be_killed(tmp_path, other_user):
+    box = UserSandbox(tmp_path, "agent", {"PATH": os.environ["PATH"]})
+    (tmp_path / "busy").write_text("99")
+
+    with pytest.raises(HarnessError, match="agent"):
+        box.run("true")
+    assert other_user.read_text().splitlines().count(KILL) == 1 + sandbox.KILL_ATTEMPTS
+
+
+def test_the_run_tool_describes_the_sandbox_it_runs_in(tmp_path, other_user):
+    def describe(box):
+        return next(tool for tool in build_tools(tmp_path, box, tmp_path / "notes.md") if tool.name == "run").description
+
+    assert "There is no network access." in describe(LocalSandbox(tmp_path))
+    isolated = describe(UserSandbox(tmp_path, "agent", {}))
+    assert "no network access" not in isolated and "killed" in isolated

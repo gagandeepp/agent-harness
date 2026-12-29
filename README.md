@@ -204,6 +204,12 @@ reads or writes files in the checkout. `.git` is mounted read-only and the
 network is disconnected after `setup`. `--no-sandbox` runs commands directly on this machine
 instead, with no isolation.
 
+A program that embeds the harness where it cannot start containers can use `UserSandbox`, which
+runs each command through `sudo` as a second, unprivileged Unix user and kills everything that
+user is running afterwards. It needs that user, used for nothing else, and a sudo rule that lets
+the program run commands as them without a password. The network stays on. The CLI does not
+offer it.
+
 ## Evals
 
 Each line of the cases file is one past ticket whose fix is already merged:

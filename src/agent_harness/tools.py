@@ -118,7 +118,7 @@ def build_tools(root: Path, sandbox: Sandbox, notes: Path, git_env: Mapping[str,
         spec(
             run,
             "Run a shell command from the repository root, e.g. the test command. "
-            "There is no network access.",
+            + sandbox.run_note,
             ["command"],
         ),
         spec(

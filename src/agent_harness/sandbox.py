@@ -1,7 +1,8 @@
 """Where the agent's shell commands and the gates run."""
 
 import subprocess
-from collections.abc import Iterator
+import time
+from collections.abc import Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 
@@ -9,10 +10,14 @@ from agent_harness import HarnessError
 
 COMMAND_TIMEOUT = 900  # seconds
 TIMED_OUT = 124  # the exit code of a command that ran out of time, as `timeout` reports it
+KILL_ATTEMPTS = 5
+KILL_PAUSE = 0.1  # seconds, times the attempt number
 
 
 class LocalSandbox:
     """Runs commands directly on the host. No isolation: only for repos and models you trust."""
+
+    run_note = "There is no network access."
 
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -50,6 +55,8 @@ class DockerSandbox:
     harness's own git commands would later execute on the host. The network is cut after
     setup, so dependencies must be installed by the setup command.
     """
+
+    run_note = "There is no network access."
 
     def __init__(self, root: Path, image: str) -> None:
         self.container = _docker(
@@ -95,7 +102,66 @@ class DockerSandbox:
         subprocess.run(["docker", "rm", "-f", self.container], capture_output=True)
 
 
-Sandbox = LocalSandbox | DockerSandbox
+class UserSandbox:
+    """Runs commands as a second, unprivileged user, for where a container cannot be started.
+
+    Needs a sudo rule that lets this process run commands as `user` without a password. The
+    network stays on. Everything `user` is running is killed after each command, so nothing is
+    left to touch the checkout while the harness does; the user must be the sandbox's alone.
+    """
+
+    run_note = "Anything still running when the command ends is killed."
+
+    def __init__(self, root: Path, user: str, env: Mapping[str, str]) -> None:
+        self.root = root
+        self.user = user
+        self.env = dict(env)
+        self._kill_all()  # an earlier run may have been stopped before it could clean up
+
+    def setup(self, command: str | None) -> None:
+        if command:
+            _check_setup(command, *self.run(command))
+
+    def run(self, command: str) -> tuple[int, str]:
+        pairs = [f"{key}={value}" for key, value in self.env.items()]
+        try:
+            done = subprocess.run(
+                [*self._as_user(), "env", "-i", *pairs, "sh", "-c", command],
+                cwd=self.root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+                timeout=COMMAND_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            return TIMED_OUT, f"timed out after {COMMAND_TIMEOUT}s"
+        finally:
+            self._kill_all()
+        return done.returncode, done.stdout
+
+    def paused(self) -> AbstractContextManager[None]:
+        return nullcontext()  # nothing to freeze: no process of the user outlives its command
+
+    def close(self) -> None:
+        self._kill_all()
+
+    def _as_user(self) -> list[str]:
+        return ["sudo", "-n", "-u", self.user, "--"]
+
+    def _kill_all(self) -> None:
+        for attempt in range(1, KILL_ATTEMPTS + 1):
+            # -1 is every process of whoever runs kill, so it must only ever run through sudo.
+            subprocess.run([*self._as_user(), "/bin/kill", "-KILL", "--", "-1"], capture_output=True)
+            # pgrep exits 1 when it finds nothing; a process can fork while it is being killed.
+            if subprocess.run(["pgrep", "-u", self.user], capture_output=True).returncode == 1:
+                return
+            if attempt < KILL_ATTEMPTS:
+                time.sleep(KILL_PAUSE * attempt)
+        raise HarnessError(f"could not kill the processes of user {self.user}")
+
+
+Sandbox = LocalSandbox | DockerSandbox | UserSandbox
 
 
 def _docker(*args: str) -> str:
