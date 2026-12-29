@@ -7,7 +7,8 @@ from agent_harness.intake import WorkItem
 from agent_harness.loop import Limits
 from agent_harness.pipelines import PIPELINES
 from agent_harness.runtime import create_run, open_run
-from agent_harness.types import Message, ModelResponse, ToolCall
+from agent_harness.testing import ScriptedClient, call, say
+from agent_harness.types import Message, ModelResponse
 from agent_harness.workspace import deliver
 
 TEST_BUG = "import unittest\nfrom calc import add\n\nclass T(unittest.TestCase):\n    def test_sum(self):\n        self.assertEqual(add(2, 2), 4)\n"
@@ -41,34 +42,6 @@ def commit(repo: Path, message: str) -> str:
     return subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
     ).stdout.strip()
-
-
-class ScriptedClient:
-    """Stands in for the LLM: replays a fixed list of assistant turns and records what it was sent."""
-
-    def __init__(self, turns: list[Message | ModelResponse | Exception], input_tokens: int = 10) -> None:
-        self.turns = iter(turns)
-        self.input_tokens = input_tokens
-        self.seen: list[tuple[str, list[str]]] = []  # (system prompt, tool names) per call
-        self.sent: list[list[Message]] = []  # the conversation per call
-
-    def complete(self, system, messages, tools) -> ModelResponse:
-        self.seen.append((system, [tool.name for tool in tools]))
-        self.sent.append(list(messages))
-        turn = next(self.turns)
-        if isinstance(turn, Exception):  # a scripted outage
-            raise turn
-        if isinstance(turn, ModelResponse):
-            return turn
-        return ModelResponse(turn, input_tokens=self.input_tokens, output_tokens=5)
-
-
-def call(name: str, /, **args: str) -> Message:
-    return Message("assistant", tool_calls=(ToolCall(f"call-{name}", name, args),))
-
-
-def say(text: str) -> Message:
-    return Message("assistant", text)
 
 
 def cut_off(message: Message) -> ModelResponse:

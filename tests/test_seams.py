@@ -188,3 +188,12 @@ def test_docker_sandbox_resumes_the_container_even_when_the_work_inside_the_paus
         raise ToolError("refused")
 
     assert calls.read_text().splitlines()[1:] == ["pause box", "unpause box"]
+
+
+def test_the_fake_model_ships_with_the_package():
+    from agent_harness.testing import ScriptedClient, call, say
+
+    client = ScriptedClient([call("run", command="ls"), say("done")])
+
+    assert client.complete("sys", [], []).message.tool_calls[0].args == {"command": "ls"}
+    assert client.complete("sys", [], []).message.text == "done"
