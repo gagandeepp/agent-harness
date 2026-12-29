@@ -21,6 +21,7 @@ class LocalSandbox:
     """Runs commands directly on the host. No isolation: only for repos and models you trust."""
 
     run_note = "There is no network access."
+    git_env: Mapping[str, str] = {}  # git follows the checkout's own .git
 
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -60,6 +61,7 @@ class DockerSandbox:
     """
 
     run_note = "There is no network access."
+    git_env: Mapping[str, str] = {}  # git follows the checkout's own .git
 
     def __init__(self, root: Path, image: str) -> None:
         self.container = _docker(
@@ -117,27 +119,26 @@ class UserSandbox:
     - `paused()` freezes nothing: it relies on no process of the user outliving a command. That
       holds only if the user has no way to start work later (cron, `at`, systemd user timers).
       The machine must not offer those to the user.
-    - The constructor refuses a checkout whose `.git` the user can write. That check does not
-      make git safe: a user who can write the checkout's top folder can rename `.git` and put
-      another in its place, unless that folder is sticky and `.git` belongs to someone else.
-    - So run git only against a git dir you name yourself (`GIT_DIR`) that the user cannot
-      write, and give the same one to `build_tools(git_env=...)`, which covers the two built-in
-      tools that run git.
-    - `workspace.py` and `verify.py` follow the checkout's own `.git`. Do not use them on a
-      checkout this user can write. The CLI never does: it offers only `LocalSandbox` and
+    - You name `git_dir`, the git dir for this checkout. It must be a full git dir, and the user
+      must not be able to write it or the folder that holds it (the constructor refuses
+      otherwise). The built-in tools that run git use it.
+    - `workspace.py` and `verify.py` follow the checkout's own `.git` instead, so do not use them
+      on a checkout this user can write. The CLI never does: it offers only `LocalSandbox` and
       `DockerSandbox`.
     """
 
     run_note = "Anything still running when the command ends is killed."
 
-    def __init__(self, root: Path, user: str, env: Mapping[str, str]) -> None:
+    def __init__(self, root: Path, user: str, env: Mapping[str, str], git_dir: Path) -> None:
         self.root = root
         self.user = user
         self.env = dict(env)
+        git_dir = git_dir.resolve()
+        self.git_env = {"GIT_DIR": str(git_dir), "GIT_WORK_TREE": str(root.resolve())}
         probe = _need(subprocess.run, [*self._as_user(), "true"], capture_output=True, text=True)
         if probe.returncode:
             raise HarnessError(f"cannot run commands as {user}: {probe.stderr.strip()}")
-        self._refuse_writable_git_dir()
+        self._check_git_dir(git_dir)
         self._kill_all()  # an earlier run may have been stopped before it could clean up
 
     def setup(self, command: str | None) -> None:
@@ -184,21 +185,23 @@ class UserSandbox:
     def _as_user(self) -> list[str]:
         return ["sudo", "-n", "-u", self.user, "--"]
 
-    def _refuse_writable_git_dir(self) -> None:
-        git_dir = self.root / ".git"
-        if not git_dir.exists():
-            return
-        found = _need(
-            subprocess.run,
-            [*self._as_user(), "find", str(git_dir), "-writable", "-print", "-quit"],
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-        if found:
-            raise HarnessError(
-                f"{self.user} can write {found}; the sandbox user must not be able to change .git, "
-                "where the harness itself runs git"
-            )
+    def _check_git_dir(self, git_dir: Path) -> None:
+        # A linked worktree's git dir (it has `commondir`) keeps its config and hooks elsewhere.
+        if not git_dir.is_dir() or (git_dir / "commondir").exists():
+            raise HarnessError(f"{git_dir} must be a full git dir: a directory, and not a linked worktree's")
+        # The folder first: whoever can write it can swap the whole git dir for another.
+        for query in (
+            [str(git_dir.parent), "-maxdepth", "0", "-writable", "-print"],
+            [str(git_dir), "-writable", "-print", "-quit"],
+        ):
+            done = _need(subprocess.run, [*self._as_user(), "find", *query], capture_output=True, text=True)
+            if done.returncode:
+                raise HarnessError(f"cannot check what {self.user} can write: {done.stderr.strip()}")
+            if done.stdout:
+                raise HarnessError(
+                    f"{self.user} can write {done.stdout.splitlines()[0]}; "
+                    "the sandbox user must not be able to change or replace the git dir"
+                )
 
     def _kill_all(self) -> None:
         for attempt in range(1, KILL_ATTEMPTS + 1):

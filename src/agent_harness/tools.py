@@ -43,9 +43,11 @@ def build_tools(root: Path, sandbox: Sandbox, notes: Path, git_env: Mapping[str,
     """`notes` is the run's shared notes file, written by the `remember` tool.
 
     `git_env` overrides the environment the git tools run with, such as GIT_DIR for a git dir kept outside the checkout.
+    It is applied on top of the sandbox's own `git_env`.
     """
     root = root.resolve()
-    git_environment = {**os.environ, **git_env} if git_env is not None else None
+    git_overrides = {**sandbox.git_env, **(git_env or {})}
+    git_environment = {**os.environ, **git_overrides} if git_overrides else None
 
     def resolve(path: str) -> Path:
         return confine(root, path)

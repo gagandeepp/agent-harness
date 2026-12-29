@@ -236,9 +236,9 @@ def other_user(tmp_path, monkeypatch):
 
     The fake sudo runs a command only when it is `env ...`. It must never run the `kill -KILL -- -1` it is
     handed: as the person running the tests, that would kill every process they own.
-    A number in the `busy` file is how many more times pgrep finds a process of the user.
-    While a `denied` file exists sudo refuses everything; while a `writable` file exists its stand-in for find
-    reports something the user can write.
+    Switches: a `denied` file makes sudo refuse, a `writable` file makes its stand-in for find report the path
+    it was asked about, a `broken` file makes find fail, and a number in the `busy` file is how many more
+    times pgrep finds a process of the user.
     """
     bin_dir, calls, busy = tmp_path / "bin", tmp_path / "calls", tmp_path / "busy"
     bin_dir.mkdir()
@@ -248,7 +248,8 @@ def other_user(tmp_path, monkeypatch):
         'while [ "$1" != "--" ]; do shift; done\nshift\n'
         'case "$1" in\n'
         '  env) exec "$@" ;;\n'
-        f'  find) if [ -e {tmp_path}/writable ]; then echo "$2/hooks"; fi ;;\n'
+        f'  find) if [ -e {tmp_path}/broken ]; then echo "find: boom" >&2; exit 2; fi\n'
+        f'        if [ -e {tmp_path}/writable ]; then echo "$2"; fi ;;\n'
         'esac\n'
     )
     (bin_dir / "pgrep").write_text(
@@ -265,29 +266,37 @@ def other_user(tmp_path, monkeypatch):
 KILL = "-n -u agent -- /bin/kill -KILL -- -1"
 
 
+def user_box(tmp_path, env=None):
+    """A UserSandbox on tmp_path with its git dir outside the checkout, as the sandbox requires."""
+    git_dir = tmp_path.parent / f"{tmp_path.name}.git"
+    git_dir.mkdir(exist_ok=True)
+    return UserSandbox(tmp_path, "agent", {"PATH": os.environ["PATH"], **(env or {})}, git_dir)
+
+
 def test_user_sandbox_runs_a_command_as_the_other_user_with_only_the_environment_it_is_given(tmp_path, monkeypatch, other_user):
     monkeypatch.setenv("SECRET", "from the harness's own environment")
-    box = UserSandbox(tmp_path, "agent", {"PATH": os.environ["PATH"], "GREETING": "hi"})
+    box = user_box(tmp_path, {"GREETING": "hi"})
 
     assert box.run('echo "$GREETING ${SECRET:-unset}"') == (0, "hi unset\n")
     assert Path(box.run("pwd")[1].strip()).samefile(tmp_path)
     calls = other_user.read_text().splitlines()
     assert calls[0] == "-n -u agent -- true"  # may it act as the user at all?
-    assert calls[1] == KILL  # whatever an earlier session left behind goes next
-    assert calls[2].startswith("-n -u agent -- env -i ") and calls[3] == KILL
+    assert calls[1].startswith("-n -u agent -- find ") and calls[2].startswith("-n -u agent -- find ")
+    assert calls[3] == KILL  # whatever an earlier session left behind goes before the first command
+    assert calls[4].startswith("-n -u agent -- env -i ") and calls[5] == KILL
     assert calls.count(KILL) == 3
 
 
 def test_user_sandbox_cleans_up_after_a_command_that_ran_out_of_time(tmp_path, monkeypatch, other_user):
     monkeypatch.setattr(sandbox, "COMMAND_TIMEOUT", 1)
-    box = UserSandbox(tmp_path, "agent", {"PATH": os.environ["PATH"]})
+    box = user_box(tmp_path)
 
     assert box.run("exec sleep 30") == (TIMED_OUT, "timed out after 1s")
     assert other_user.read_text().splitlines()[-1] == KILL
 
 
 def test_user_sandbox_kills_again_while_any_process_of_the_user_is_left(tmp_path, other_user):
-    box = UserSandbox(tmp_path, "agent", {"PATH": os.environ["PATH"]})
+    box = user_box(tmp_path)
     (tmp_path / "busy").write_text("2")  # found twice more, as when a process forks while it is being killed
 
     assert box.run("true")[0] == 0
@@ -295,7 +304,7 @@ def test_user_sandbox_kills_again_while_any_process_of_the_user_is_left(tmp_path
 
 
 def test_user_sandbox_stops_the_run_when_the_users_processes_cannot_be_killed(tmp_path, other_user):
-    box = UserSandbox(tmp_path, "agent", {"PATH": os.environ["PATH"]})
+    box = user_box(tmp_path)
     (tmp_path / "busy").write_text("99")
 
     with pytest.raises(HarnessError, match="agent"):
@@ -308,7 +317,7 @@ def test_the_run_tool_describes_the_sandbox_it_runs_in(tmp_path, other_user):
         return next(tool for tool in build_tools(tmp_path, box, tmp_path / "notes.md") if tool.name == "run").description
 
     assert "There is no network access." in describe(LocalSandbox(tmp_path))
-    isolated = describe(UserSandbox(tmp_path, "agent", {}))
+    isolated = describe(user_box(tmp_path))
     assert "no network access" not in isolated and "killed" in isolated
 
 
@@ -316,7 +325,7 @@ def test_user_sandbox_says_at_once_when_it_may_not_act_as_the_user(tmp_path, oth
     (tmp_path / "denied").touch()
 
     with pytest.raises(HarnessError, match="cannot run commands as agent: sudo: a password is required"):
-        UserSandbox(tmp_path, "agent", {"PATH": os.environ["PATH"]})
+        user_box(tmp_path)
     assert KILL not in other_user.read_text().splitlines()
 
 
@@ -325,27 +334,56 @@ def test_user_sandbox_names_a_program_it_cannot_find(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(tmp_path / "empty"))  # no sudo of any kind can be reached
 
     with pytest.raises(HarnessError, match="sudo is not installed"):
-        UserSandbox(tmp_path, "agent", {})
+        UserSandbox(tmp_path, "agent", {}, tmp_path / "empty")
 
 
 def test_user_sandbox_does_not_wait_for_a_process_the_command_left_running(tmp_path, monkeypatch, other_user):
     monkeypatch.setattr(sandbox, "COMMAND_TIMEOUT", 3)
-    box = UserSandbox(tmp_path, "agent", {"PATH": os.environ["PATH"]})
+    box = user_box(tmp_path)
 
     assert box.run("sleep 5 & echo started") == (0, "started\n")
 
 
-def test_user_sandbox_refuses_a_checkout_whose_git_dir_the_user_can_write(tmp_path, other_user):
-    (tmp_path / ".git").mkdir()
-    (tmp_path / "writable").touch()  # the stand-in for find reports something the user can write
+def test_user_sandbox_gives_the_command_no_input_to_read(tmp_path, monkeypatch, other_user):
+    monkeypatch.setattr(sandbox, "COMMAND_TIMEOUT", 3)
+    box = user_box(tmp_path)
 
-    with pytest.raises(HarnessError, match=r"agent can write .*\.git/hooks"):
-        UserSandbox(tmp_path, "agent", {"PATH": os.environ["PATH"]})
+    assert box.run("cat; echo end") == (0, "end\n")
+
+
+def test_user_sandbox_refuses_a_git_dir_the_user_could_change_or_replace(tmp_path, other_user):
+    (tmp_path / "writable").touch()  # the stand-in for find reports the path it is asked about
+
+    with pytest.raises(HarnessError, match="agent can write"):
+        user_box(tmp_path)
     assert KILL not in other_user.read_text().splitlines()
 
 
-def test_user_sandbox_gives_the_command_no_input_to_read(tmp_path, monkeypatch, other_user):
-    monkeypatch.setattr(sandbox, "COMMAND_TIMEOUT", 3)
-    box = UserSandbox(tmp_path, "agent", {"PATH": os.environ["PATH"]})
+def test_user_sandbox_refuses_when_it_cannot_tell_whether_the_git_dir_is_safe(tmp_path, other_user):
+    (tmp_path / "broken").touch()  # the stand-in for find fails
 
-    assert box.run("cat; echo end") == (0, "end\n")
+    with pytest.raises(HarnessError, match="find: boom"):
+        user_box(tmp_path)
+
+
+def test_user_sandbox_refuses_the_git_dir_of_a_linked_worktree(tmp_path, other_user):
+    git_dir = tmp_path.parent / f"{tmp_path.name}.git"
+    git_dir.mkdir()
+    (git_dir / "commondir").write_text("../..\n")
+
+    with pytest.raises(HarnessError, match="linked worktree"):
+        UserSandbox(tmp_path, "agent", {}, git_dir)
+
+
+def test_the_git_tools_of_a_user_sandbox_use_its_git_dir_without_being_told(tmp_path, other_user):
+    root, git_dir = tmp_path / "repo", tmp_path / "real.git"
+    root.mkdir()
+    (root / "a.py").write_text("needle\n")
+    for args in (["init", "-q", f"--separate-git-dir={git_dir}"], ["add", "-A"], ["commit", "-q", "-m", "initial"]):
+        subprocess.run(["git", *args], cwd=root, check=True)
+    (root / ".git").write_text("gitdir: /nonexistent\n")  # what the sandbox user could leave behind
+    box = UserSandbox(root, "agent", {"PATH": os.environ["PATH"]}, git_dir)
+    tools = {spec.name: spec for spec in build_tools(root, box, tmp_path / "notes.md")}
+
+    assert tools["list_files"].run() == "a.py\n"
+    assert tools["search"].run(pattern="needle") == "a.py:1:needle\n"
