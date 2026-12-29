@@ -11,7 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Commands
 
 ```sh
-uv run --extra dev pytest                      # whole suite, about 114 tests
+uv run --extra dev pytest                      # whole suite, about 118 tests
 uv run --extra dev pytest tests/test_harness.py::test_resume_continues_after_the_last_passed_stage
 uv run --extra dev pytest -k "reviewer"        # by name
 pip install -e ".[dev]"                        # alternative to uv; then run `pytest` and `agent-harness`
@@ -51,7 +51,7 @@ Run the agent, then run the stage's gate from `verify.py`. If the gate fails, st
 - **Allowlists fail loudly.** In `runtime._select`, a tool, skill or subagent name without a wildcard that matches nothing raises `HarnessError`. `open_run` assembles every agent up front so this happens before any model call.
 - **Delegation is one level deep.** `_assemble` withholds the `delegate` tool from a subagent.
 - **`events.jsonl` is the only log.** Anything the harness does goes through `EventLog.emit`; `trace.py` and the eval scorecards are built from that file alone.
-- File tools act on the checkout directly and are confined by `resolve` inside `tools.build_tools` (nothing outside the checkout or inside `.git`). Anything that executes goes through `sandbox.py`.
+- File tools act on the checkout directly and are confined by `tools.confine` (nothing outside the checkout or inside `.git`). Anything that executes goes through `sandbox.py`.
 
 ## Tests
 

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Literal
 
 from agent_harness import HarnessError, require_env
+from agent_harness.tools import ToolError, confine
 
 
 @dataclass(frozen=True)
@@ -44,7 +45,10 @@ def from_jira(key: str) -> WorkItem:
 
 def from_intent(root: Path, path: str) -> WorkItem:
     """Read an intent file that is committed in the target repo."""
-    file = root / path
+    try:
+        file = confine(root, path)  # a repo could commit a link to a private file on this machine
+    except ToolError as error:
+        raise HarnessError(f"cannot read the intent file: {error}") from error
     if not file.is_file():
         raise HarnessError(f"{path} does not exist in the repository")
     body = file.read_text()

@@ -59,6 +59,16 @@ def test_feature_writes_spec_and_plan_for_review_then_implements(target_repo, tm
     assert gates == [("spec", False), ("spec", True), ("plan", True), ("implement", True)]
 
 
+@pytest.mark.parametrize("target, reason", [("host.txt", "outside the repository"), ("repo/.git/config", "off limits")])
+def test_an_intent_file_that_links_to_a_private_file_is_refused(tmp_path, target, reason):
+    (tmp_path / "repo" / ".git").mkdir(parents=True)
+    (tmp_path / target).write_text("a token")
+    (tmp_path / "repo" / "intent.md").symlink_to(tmp_path / target)
+
+    with pytest.raises(HarnessError, match=reason):
+        from_intent(tmp_path / "repo", "intent.md")
+
+
 def test_red_baseline_stops_the_run_before_the_model_is_called(target_repo, tmp_path):
     (target_repo / "test_calc.py").write_text("raise SystemExit(1)\n")
     commit(target_repo, "break the suite")

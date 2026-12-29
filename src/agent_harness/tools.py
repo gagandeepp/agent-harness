@@ -21,17 +21,29 @@ def truncate(text: str) -> str:
     return f"{text[:4000]}\n... [{len(text) - MAX_OUTPUT} characters omitted] ...\n{text[-8000:]}"
 
 
+def confine(root: Path, path: str) -> Path:
+    """Where `path` really leads, links followed. Refused if that is outside the checkout or inside .git."""
+    root = root.resolve()
+    target = (root / path).resolve()
+    if not target.is_relative_to(root):
+        raise ToolError(f"{path} is outside the repository")
+    # A disk that ignores case also opens .git as .GIT, and a Windows disk as GIT~1. Neither name
+    # is normalised by resolve(), so compare the folders themselves as well.
+    git_dir = root / ".git"
+    named_git = any(part.lower() == ".git" for part in target.relative_to(root).parts)
+    if named_git or git_dir.exists() and any(
+        folder.exists() and folder.samefile(git_dir) for folder in (target, *target.parents)
+    ):
+        raise ToolError(".git is off limits")
+    return target
+
+
 def build_tools(root: Path, sandbox: Sandbox, notes: Path) -> list[ToolSpec]:
     """`notes` is the run's shared notes file, written by the `remember` tool."""
     root = root.resolve()
 
     def resolve(path: str) -> Path:
-        target = (root / path).resolve()
-        if not target.is_relative_to(root):
-            raise ToolError(f"{path} is outside the repository")
-        if ".git" in target.relative_to(root).parts:
-            raise ToolError(".git is off limits")
-        return target
+        return confine(root, path)
 
     def read_file(path: str) -> str:
         with sandbox.paused():

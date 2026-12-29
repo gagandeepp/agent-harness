@@ -130,7 +130,9 @@ def test_make_client_names_the_providers_it_knows():
         make_client("nope:m")
 
 
-@pytest.mark.parametrize("path", ["../outside.txt", "/etc/passwd", ".git/hooks/pre-commit", "sub/../.git/config"])
+@pytest.mark.parametrize("path", [
+    "../outside.txt", "/etc/passwd", ".git/hooks/pre-commit", "sub/../.git/config", ".GIT/hooks/pre-commit",
+])
 def test_file_tools_refuse_paths_outside_the_checkout_and_inside_dot_git(tmp_path, path):
     (tmp_path / "repo" / ".git" / "hooks").mkdir(parents=True)
     root = tmp_path / "repo"
@@ -138,6 +140,17 @@ def test_file_tools_refuse_paths_outside_the_checkout_and_inside_dot_git(tmp_pat
 
     with pytest.raises(ToolError):
         write_file.run(path=path, content="x")
+
+
+def test_file_tools_refuse_the_git_folder_under_another_name(tmp_path):
+    # A link stands in for the short name a Windows disk gives .git: GIT~1 is the same folder.
+    root = tmp_path / "repo"
+    (root / "GIT~1").mkdir(parents=True)
+    (root / ".git").symlink_to("GIT~1")
+    write_file = next(t for t in build_tools(root, LocalSandbox(root), tmp_path / "notes.md") if t.name == "write_file")
+
+    with pytest.raises(ToolError, match="off limits"):
+        write_file.run(path="GIT~1/hooks/pre-commit", content="x")
 
 
 @pytest.mark.parametrize("tool, args", [

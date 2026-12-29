@@ -10,7 +10,7 @@ Everything here runs without a model, so you can study it offline:
 
 ```sh
 pip install -e ".[dev]"
-pytest                      # 114 tests; each one drives the harness with a scripted fake model
+pytest                      # 118 tests; each one drives the harness with a scripted fake model
 ```
 
 `tests/conftest.py` holds the fake: `ScriptedClient` replays a list of assistant turns and
@@ -72,7 +72,9 @@ function. The name, description and schema are sent to the model on every call; 
 so their wording matters as much as the system prompt's. `build_tools` in `tools.py` defines
 seven. Things to notice:
 
-- **Paths are confined.** `resolve` refuses anything outside the checkout or inside `.git`.
+- **Paths are confined.** `confine` follows links, then refuses anything outside the checkout or
+  inside `.git`, whatever name the disk gives it. The `--intent` file goes through the same check
+  (`test_an_intent_file_that_links_to_a_private_file_is_refused`).
 - **Output is capped.** `truncate` keeps the head and a larger tail, because a test run reports
   its failures at the end. Uncapped output is the fastest way to fill a context window.
 - **`edit_file` demands exactly one match.** The model has to quote enough surrounding text to be
