@@ -75,6 +75,16 @@ def test_an_agents_effort_reaches_the_client_it_runs_on(target_repo, tmp_path):
     assert ("fake:default", "low") in asked and ("fake:default", "") in asked
 
 
+def test_an_effort_on_an_agent_whose_provider_takes_none_stops_the_run_before_any_model_call(target_repo, tmp_path):
+    config = tmp_path / "config"
+    write_agent(config, "fix", f"description: d\ntools: {EDITING_TOOLS}\nmodel: openai:some-model\neffort: high")
+    client = ScriptedClient(BUGFIX_TURNS)
+
+    with pytest.raises(HarnessError, match="effort"):
+        run_harness(target_repo, tmp_path, lambda root: BUG, client, config_dir=config)
+    assert client.seen == []
+
+
 def test_agent_sees_only_the_tools_its_definition_lists(target_repo, tmp_path):
     config = tmp_path / "config"
     write_agent(config, "reproduce", "description: d\ntools: read_file, write_file")

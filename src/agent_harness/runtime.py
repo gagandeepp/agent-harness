@@ -12,7 +12,7 @@ from agent_harness.events import EventLog
 from agent_harness.intake import WorkItem
 from agent_harness.loop import Limits, run_agent
 from agent_harness.mcp import McpServer
-from agent_harness.model import ModelClient
+from agent_harness.model import ModelClient, check_effort
 from agent_harness.repo_config import RepoConfig, load_repo_config
 from agent_harness.sandbox import DockerSandbox, LocalSandbox, Sandbox
 from agent_harness.state import RunState
@@ -101,6 +101,7 @@ def open_run(
         )
         for agent in definitions.agents.values():
             _assemble(run, agent, is_subagent=False)  # fail on a bad definition now, not mid-run
+            check_effort(agent.model or default_model, agent.effort)
         yield run
 
 
