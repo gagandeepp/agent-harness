@@ -5,6 +5,8 @@ from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 
+from factory import FactoryError
+
 COMMAND_TIMEOUT = 900  # seconds
 TIMED_OUT = 124  # the exit code of a command that ran out of time, as `timeout` reports it
 
@@ -50,29 +52,20 @@ class DockerSandbox:
     """
 
     def __init__(self, root: Path, image: str) -> None:
-        self.container = subprocess.run(
-            [
-                "docker", "run", "-d", "--rm",
-                # A runaway test or fork bomb should hit the container's ceiling, not the host's.
-                "--memory", "4g", "--pids-limit", "512",
-                "-v", f"{root}:/work",
-                "-v", f"{root / '.git'}:/work/.git:ro",
-                "-w", "/work",
-                image, "sleep", "infinity",
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
+        self.container = _docker(
+            "run", "-d", "--rm",
+            # A runaway test or fork bomb should hit the container's ceiling, not the host's.
+            "--memory", "4g", "--pids-limit", "512",
+            "-v", f"{root}:/work",
+            "-v", f"{root / '.git'}:/work/.git:ro",
+            "-w", "/work",
+            image, "sleep", "infinity",
+        ).strip()
 
     def setup(self, command: str | None) -> None:
         if command:
             _check_setup(command, *self.run(command))
-        subprocess.run(
-            ["docker", "network", "disconnect", "bridge", self.container],
-            check=True,
-            capture_output=True,
-        )
+        _docker("network", "disconnect", "bridge", self.container)
 
     def run(self, command: str) -> tuple[int, str]:
         # `timeout` runs inside the container: killing the docker client would leave the process alive.
@@ -92,11 +85,11 @@ class DockerSandbox:
         Otherwise a process the agent left running could swap a path for a link that leads out of
         the checkout, after the harness has checked the path and before it uses it.
         """
-        subprocess.run(["docker", "pause", self.container], check=True, capture_output=True)
+        _docker("pause", self.container)
         try:
             yield
         finally:
-            subprocess.run(["docker", "unpause", self.container], check=True, capture_output=True)
+            _docker("unpause", self.container)
 
     def close(self) -> None:
         subprocess.run(["docker", "rm", "-f", self.container], capture_output=True)
@@ -105,6 +98,16 @@ class DockerSandbox:
 Sandbox = LocalSandbox | DockerSandbox
 
 
+def _docker(*args: str) -> str:
+    try:
+        done = subprocess.run(["docker", *args], capture_output=True, text=True)
+    except FileNotFoundError:
+        raise FactoryError("docker is not installed; install it, or pass --no-sandbox") from None
+    if done.returncode:
+        raise FactoryError(f"docker {args[0]} failed:\n{done.stderr.strip()}")
+    return done.stdout
+
+
 def _check_setup(command: str, code: int, output: str) -> None:
     if code:
-        raise RuntimeError(f"setup command `{command}` exited {code}:\n{output[-4000:]}")
+        raise FactoryError(f"setup command `{command}` exited {code}:\n{output[-4000:]}")

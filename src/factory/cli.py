@@ -1,5 +1,6 @@
 import argparse
 import json
+import shlex
 import shutil
 import sys
 from datetime import datetime
@@ -108,7 +109,21 @@ def main() -> None:
             PIPELINES[run.item.kind](run)
             print(deliver(run.root, run.item, args.mode, run_dir, run.state.base))
     except FactoryError as error:
-        sys.exit(f"factory: {error}\ninspect: factory trace {run_dir}\ncontinue: factory resume {run_dir} --model ...")
+        sys.exit(f"factory: {error}{_next_steps(run_dir, args)}")
+
+
+def _next_steps(run_dir: Path, args: argparse.Namespace) -> str:
+    """The commands that apply to a stopped run, given how far it got."""
+    steps = ""
+    if (run_dir / "events.jsonl").is_file():
+        steps += f"\ninspect: {shlex.join(['factory', 'trace', str(run_dir)])}"
+    if (run_dir / "state.json").is_file():
+        resume = ["factory", "resume", str(run_dir), "--model", args.model, "--mode", args.mode]
+        resume += ["--config", str(args.config)] if args.config else []
+        resume += ["--no-sandbox"] if args.no_sandbox else []
+        resume += ["--auto-approve"] if args.auto_approve else []
+        steps += f"\ncontinue: {shlex.join(resume)}"
+    return steps
 
 
 def _ask_approval(path: Path) -> str:

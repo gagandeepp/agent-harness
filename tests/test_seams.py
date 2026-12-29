@@ -4,6 +4,7 @@ import pytest
 
 from google.genai import types as genai_types
 
+from factory import FactoryError
 from factory.adapters import anthropic, gemini, openai_compat
 from factory.model import make_client
 from factory.sandbox import DockerSandbox, LocalSandbox
@@ -91,7 +92,7 @@ def test_gemini_response_keeps_the_thought_signature_for_replay():
 
 
 def test_gemini_response_without_content_fails_loudly():
-    with pytest.raises(RuntimeError, match="no content"):
+    with pytest.raises(FactoryError, match="no content"):
         gemini.parse_response(genai_types.GenerateContentResponse(candidates=[]))
 
 
@@ -107,7 +108,7 @@ def test_make_client_builds_each_provider_from_its_key(monkeypatch, spec, key):
 
 
 def test_make_client_names_the_providers_it_knows():
-    with pytest.raises(ValueError, match="gemini"):
+    with pytest.raises(FactoryError, match="gemini"):
         make_client("nope:m")
 
 

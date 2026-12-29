@@ -76,7 +76,14 @@ def open_run(
     definitions = load_definitions(config_dir, root)
     if use_docker and not config.image:
         raise FactoryError("no sandbox image: set [sandbox] image in .factory.toml, or pass --no-sandbox")
+    log = EventLog(run_dir / "events.jsonl")
+
+    def log_stop(kind: object, error: BaseException | None, trace: object) -> None:
+        if error:
+            log.emit("stopped", {"error": f"{type(error).__name__}: {error}"})
+
     with ExitStack() as stack:
+        stack.push(log_stop)
         sandbox = DockerSandbox(root, config.image) if use_docker else LocalSandbox(root)
         stack.callback(sandbox.close)
         sandbox.setup(config.setup)
@@ -87,7 +94,7 @@ def open_run(
             tools += server.tools()
         run = Run(
             run_dir, state, root, config, definitions, tools, default_model, client_for,
-            sandbox, EventLog(run_dir / "events.jsonl"), approve, limits,
+            sandbox, log, approve, limits,
         )
         for agent in definitions.agents.values():
             _assemble(run, agent, is_subagent=False)  # fail on a bad definition now, not mid-run
