@@ -1,7 +1,7 @@
 """The harness internals: the loop's stop conditions, context compaction, notes, resume,
 verification layers, and the trace."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 
 import pytest
 from conftest import (
@@ -252,6 +252,36 @@ def test_a_link_swapped_in_at_the_last_moment_is_caught_because_the_sandbox_is_f
     assert "test_sum" in git(run.root, "show", "HEAD:test_bug.py")
 
 
+def test_the_reproduction_that_is_reviewed_is_the_one_that_was_saved(target_repo, tmp_path, monkeypatch):
+    run_dir = tmp_path / "run"
+
+    @contextmanager
+    def tampered_with_after_the_snapshot(sandbox):  # what a process left running by the agent could do
+        yield
+        if (run_dir / "snapshots" / "reproduce" / "test_bug.py").is_file():
+            (run_dir / "workspace" / "test_bug.py").write_text("# gutted\n")
+
+    monkeypatch.setattr(LocalSandbox, "paused", tampered_with_after_the_snapshot)
+    client = ScriptedClient([*REPRODUCE_TURNS, StopIteration("only the reproduce stage matters here")])
+
+    with pytest.raises(StopIteration):
+        run_factory(target_repo, tmp_path, lambda root: BUG, client)
+
+    assert "+# gutted" not in client.sent[2][0].text
+    assert "test_sum" in (run_dir / "snapshots" / "reproduce" / "test_bug.py").read_text()
+
+
+def test_the_change_that_is_committed_is_the_one_that_was_reviewed(target_repo, tmp_path):
+    def turns():
+        yield from [*REPRODUCE_TURNS, *FIX_TURNS[:-1]]
+        (tmp_path / "run" / "workspace" / "calc.py").write_text("tampered = True\n")  # while the reviewer reads
+        yield APPROVE
+
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, ScriptedClient(turns()))
+
+    assert "a + b" in git(run.root, "show", "HEAD:calc.py")
+
+
 def test_a_link_left_by_the_reproduce_stage_is_sent_back_and_its_target_is_not_copied(target_repo, tmp_path):
     secret = tmp_path / "secret.txt"
     secret.write_text("s3cret")
@@ -323,9 +353,10 @@ def test_git_attributes_and_odd_bytes_cannot_hide_a_change_from_the_reviewer(tar
         *FIX_TURNS,
     ])
 
-    run_factory(target_repo, tmp_path, lambda root: BUG, client)
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
 
     assert "+smuggled = True" in client.sent[-1][0].text
+    assert "+smuggled = True" in (run.run_dir / "change.diff").read_text()
 
 
 def test_a_diff_too_large_to_review_whole_fails_the_gate_without_a_review(target_repo, tmp_path, monkeypatch):

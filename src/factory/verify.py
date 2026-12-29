@@ -22,7 +22,7 @@ from pathlib import Path
 from factory.runtime import Run, run_named_agent
 from factory.sandbox import TIMED_OUT
 from factory.tools import truncate
-from factory.workspace import git
+from factory.workspace import diff, git
 
 MAX_DIFF = 200_000  # characters, roughly 60k tokens: half the default context budget
 # A pass counts only at the very start of the reply, allowing for markdown: further down it may be a
@@ -69,21 +69,23 @@ def approved(run: Run, path: Path) -> str:
 
 
 def reviewed(run: Run) -> str:
+    git(run.root, "add", "-A")
     return _review(run, "reviewer")
 
 
 def _review(run: Run, agent: str, evidence: str = "") -> str:
-    """Have a reviewing agent judge the diff. `evidence` is anything it needs beyond the diff."""
-    git(run.root, "add", "-A")
-    # The flags stop a .gitattributes entry or a stray byte from reducing a file to "Binary files differ".
-    diff = git(run.root, "diff", "--cached", "--text", "--no-ext-diff", "--no-textconv")
+    """Have a reviewing agent judge the staged diff. `evidence` is anything it needs beyond that.
+
+    The sandbox cannot write to the index, so what the caller staged is what gets reviewed.
+    """
+    change = diff(run.root, "--cached")
     # Never cut the diff to fit: a pass would then cover changes the reviewer was not shown.
-    if len(diff) > MAX_DIFF:
+    if len(change) > MAX_DIFF:
         return (
-            f"The diff is {len(diff)} characters, too large to review whole (the limit is {MAX_DIFF}). "
+            f"The diff is {len(change)} characters, too large to review whole (the limit is {MAX_DIFF}). "
             "Remove anything the work item does not need."
         )
-    parts = [f"# Work item: {run.item.title}", run.item.body, evidence, f"# Diff under review\n\n{diff}"]
+    parts = [f"# Work item: {run.item.title}", run.item.body, evidence, f"# Diff under review\n\n{change}"]
     task = "\n\n".join(part for part in parts if part)
     reply = run_named_agent(run, agent, task).answer.strip()
     if not PASS.match(reply) and not FAIL.search(reply):

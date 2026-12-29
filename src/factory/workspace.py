@@ -23,6 +23,14 @@ def git(root: Path, *args: str) -> str:
     return done.stdout
 
 
+def diff(root: Path, *args: str) -> str:
+    """`git diff`, with every change shown as text.
+
+    Otherwise a .gitattributes entry or a stray byte can reduce a file to "Binary files differ".
+    """
+    return git(root, "diff", "--text", "--no-ext-diff", "--no-textconv", *args)
+
+
 def clone(repo: str, dest: Path, ref: str | None) -> None:
     """Clone `owner/name` from GitHub (or any URL or path git accepts) and check out `ref`."""
     is_github_short_name = re.fullmatch(r"[\w.-]+/[\w.-]+", repo) and not Path(repo).exists()
@@ -43,13 +51,13 @@ def deliver(root: Path, item: WorkItem, mode: Mode, run_dir: Path, base: str) ->
     then already committed. `base` is the commit it started from, which tells that from no work at all.
     """
     base = base or git(root, "rev-parse", "HEAD").strip()
-    git(root, "add", "-A")
-    if git(root, "status", "--porcelain"):
+    # Commit only what the last gate staged and reviewed, not anything that changed since.
+    if git(root, "diff", "--cached", "--name-only"):
         git(root, "commit", "-m", item.title)
     elif git(root, "rev-parse", "HEAD").strip() == base:
         raise FactoryError("the pipeline passed its gates but changed nothing")
     diff_path = run_dir / "change.diff"
-    diff_path.write_text(git(root, "diff", base, "HEAD"))
+    diff_path.write_text(diff(root, base, "HEAD"))
     branch = git(root, "branch", "--show-current").strip()
     if mode == "shadow":
         return f"shadow mode: nothing pushed. Diff at {diff_path}, branch {branch} in {root}"
