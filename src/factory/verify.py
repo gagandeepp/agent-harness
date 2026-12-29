@@ -103,7 +103,10 @@ def _review(run: Run, agent: str, evidence: str = "") -> str:
     reply = run_named_agent(run, agent, task).answer.strip()
     if not PASS.match(reply) and not FAIL.search(reply):
         # Not the author's fault, so ask the reviewer again before spending a stage attempt on it.
-        task += "\n\n# Note\n\nAn earlier review gave no verdict. Start your reply with the verdict line."
+        task += (
+            "\n\n# An earlier review, which gave no verdict\n\nCheck any problem it raises, and start your "
+            f"own reply with the verdict line.\n\n{reply or '(it was empty)'}"
+        )
         reply = run_named_agent(run, agent, task).answer.strip()
     if PASS.match(reply) and not FAIL.search(reply):
         return ""

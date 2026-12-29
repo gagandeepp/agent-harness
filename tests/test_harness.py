@@ -339,7 +339,7 @@ def test_a_reviewer_that_gives_no_verdict_is_asked_again_before_the_author_is(ta
     run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
 
     assert [e["passed"] for e in events(run, "gate") if e["stage"] == "fix"] == [True]
-    assert "no verdict" in client.sent[-1][0].text
+    assert reply in client.sent[-1][0].text  # the second reviewer sees what the first one said
 
 
 # --- observability ---
