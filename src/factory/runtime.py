@@ -116,7 +116,7 @@ def _assemble(run: Run, agent: AgentDef, is_subagent: bool) -> tuple[str, list[T
 
     skills = [definitions.skills[name] for name in _select(definitions.skills, agent.skills, "skill", agent.name)]
     if skills:
-        tools.append(_skill_tool(skills))
+        tools.append(_skill_tool(run, skills))
         listing = "\n".join(f"- {skill.name}: {skill.description}" for skill in skills)
         system.append(f"# Skills\n\nBefore doing work a skill covers, load it with the `skill` tool.\n\n{listing}")
 
@@ -144,16 +144,17 @@ def _select(available: Iterable[str], patterns: tuple[str, ...], kind: str, agen
     return list(dict.fromkeys(chosen))
 
 
-def _skill_tool(skills: list[Skill]) -> ToolSpec:
-    folders = {skill.name: skill.folder.resolve() for skill in skills}
+def _skill_tool(run: Run, skills: list[Skill]) -> ToolSpec:
+    folders = {skill.name: skill.folder for skill in skills}
 
     def skill(name: str, file: str = "SKILL.md") -> str:
         if name not in folders:
             raise ToolError(f"unknown skill {name}; choose one of {', '.join(folders)}")
-        target = (folders[name] / file).resolve()
-        if not target.is_relative_to(folders[name]):
-            raise ToolError(f"{file} is outside the skill")
-        return target.read_text()
+        with run.sandbox.paused():
+            target = (folders[name] / file).resolve()
+            if not target.is_relative_to(folders[name]):
+                raise ToolError(f"{file} is outside the skill")
+            return target.read_text()
 
     return ToolSpec(
         "skill",

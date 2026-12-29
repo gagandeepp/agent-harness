@@ -33,7 +33,7 @@ class AgentDef:
 class Skill:
     name: str
     description: str
-    folder: Path
+    folder: Path  # resolved at load, so a link an agent puts in its place later leads outside it
 
 
 @dataclass(frozen=True)
@@ -68,7 +68,10 @@ def load_definitions(config_dir: Path | None, repo_root: Path) -> Definitions:
             fields, _ = _frontmatter(file)
             if "description" not in fields:
                 raise FactoryError(f"{file}: frontmatter needs a description")
-            skills[file.parent.name] = Skill(file.parent.name, fields["description"], file.parent)
+            resolved = file.parent.resolve()
+            if folder.is_relative_to(repo_root) and not resolved.is_relative_to(repo_root.resolve()):
+                raise FactoryError(f"{file.parent} is a link that leads outside the repository")
+            skills[file.parent.name] = Skill(file.parent.name, fields["description"], resolved)
 
     system = next(layer / "system.md" for layer in reversed(layers) if (layer / "system.md").is_file())
     mcp_file = config_dir / "mcp.json" if config_dir else None

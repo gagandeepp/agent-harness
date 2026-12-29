@@ -1,10 +1,12 @@
+from contextlib import nullcontext
+
 import pytest
 
 from google.genai import types as genai_types
 
 from factory.adapters import anthropic, gemini, openai_compat
 from factory.model import make_client
-from factory.sandbox import LocalSandbox
+from factory.sandbox import DockerSandbox, LocalSandbox
 from factory.tools import ToolError, build_tools
 from factory.types import Message, ToolCall
 
@@ -117,3 +119,40 @@ def test_file_tools_refuse_paths_outside_the_checkout_and_inside_dot_git(tmp_pat
 
     with pytest.raises(ToolError):
         write_file.run(path=path, content="x")
+
+
+@pytest.mark.parametrize("tool, args", [
+    ("read_file", {}), ("write_file", {"content": "x"}), ("edit_file", {"old": "precious", "new": "x"}),
+])
+def test_file_tools_check_the_path_only_once_the_sandbox_is_frozen(tmp_path, tool, args):
+    root, outside = tmp_path / "repo", tmp_path / "outside"
+    (root / "sub").mkdir(parents=True)
+    outside.mkdir()
+    (outside / "a.txt").write_text("precious")
+
+    class SwapsThenFreezes(LocalSandbox):
+        def paused(self):
+            (root / "sub").rmdir()
+            (root / "sub").symlink_to(outside)
+            return nullcontext()
+
+    tools = {spec.name: spec for spec in build_tools(root, SwapsThenFreezes(root), tmp_path / "notes.md")}
+
+    with pytest.raises(ToolError, match="outside the repository"):
+        tools[tool].run(path="sub/a.txt", **args)
+    assert (outside / "a.txt").read_text() == "precious"
+
+
+def test_docker_sandbox_resumes_the_container_even_when_the_work_inside_the_pause_fails(tmp_path, monkeypatch):
+    calls = tmp_path / "calls"
+    docker = tmp_path / "bin" / "docker"
+    docker.parent.mkdir()
+    docker.write_text(f'#!/bin/sh\necho "$1 $2" >> {calls}\necho box\n')
+    docker.chmod(0o755)
+    monkeypatch.setenv("PATH", str(docker.parent), prepend=":")
+    sandbox = DockerSandbox(tmp_path, "image")
+
+    with pytest.raises(ToolError), sandbox.paused():
+        raise ToolError("refused")
+
+    assert calls.read_text().splitlines()[1:] == ["pause box", "unpause box"]

@@ -49,23 +49,8 @@ def bug_reproduced(run: Run) -> str:
             f"`{run.config.test}` timed out, which does not show the bug. If the bug is a hang, give the "
             "new test a short timeout of its own so that it fails."
         )
-    git(run.root, "add", "-A")
-    changed = git(run.root, "diff", "--cached", "--name-only", "--diff-filter=d", "-z").split("\0")[:-1]
-    if not changed:
-        return f"`{run.config.test}` fails, but no test was added."
-    irregular = [path for path in changed if _link_on(run.root, Path(path)) or not (run.root / path).is_file()]
-    if irregular:
-        return f"Replace these with regular files, or remove them: {', '.join(irregular)}"
     evidence = f"# Output of `{run.config.test}`, which exited {code}\n\n{truncate(output)}"
-    objection = _review(run, "repro-check", evidence)
-    if objection:
-        return objection
-    # Keep the reproducing test as written, for the oracle check after the fix.
-    snapshot = _snapshot_dir(run)
-    for path in changed:
-        (snapshot / path).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(run.root / path, snapshot / path)
-    return ""
+    return _snapshot_reproducing_test(run) or _review(run, "repro-check", evidence)
 
 
 def bug_fixed(run: Run) -> str:
@@ -113,20 +98,39 @@ def _review(run: Run, agent: str, evidence: str = "") -> str:
     return f"The reviewer rejected the change:\n{reply or '(it gave no verdict)'}"
 
 
+def _snapshot_reproducing_test(run: Run) -> str:
+    """Keep every file the reproduce stage wrote as it stands, for the oracle check after the fix."""
+    snapshot = _snapshot_dir(run)
+    shutil.rmtree(snapshot, ignore_errors=True)  # left by an attempt that the review then rejected
+    with run.sandbox.paused():
+        git(run.root, "add", "-A")
+        changed = git(run.root, "diff", "--cached", "--name-only", "--diff-filter=d", "-z").split("\0")[:-1]
+        if not changed:
+            return f"`{run.config.test}` fails, but no test was added."
+        irregular = [path for path in changed if _link_on(run.root, Path(path)) or not (run.root / path).is_file()]
+        if irregular:
+            return f"Replace these with regular files, or remove them: {', '.join(irregular)}"
+        for path in changed:
+            (snapshot / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(run.root / path, snapshot / path)
+    return ""
+
+
 def _restore_reproducing_test(run: Run) -> str:
     """Put back any file from the reproduce stage that the fix stage changed or deleted."""
     snapshot = _snapshot_dir(run)
     restored = []
-    for original in snapshot.rglob("*"):
-        path = original.relative_to(snapshot)
-        target = run.root / path
-        link = _link_on(run.root, path)
-        if original.is_file() and (link or not target.is_file() or target.read_bytes() != original.read_bytes()):
-            if link:
-                link.unlink()
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(original, target)
-            restored.append(str(path))
+    with run.sandbox.paused():
+        for original in snapshot.rglob("*"):
+            path = original.relative_to(snapshot)
+            target = run.root / path
+            link = _link_on(run.root, path)
+            if original.is_file() and (link or not target.is_file() or target.read_bytes() != original.read_bytes()):
+                if link:
+                    link.unlink()
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(original, target)
+                restored.append(str(path))
     if not restored:
         return ""
     run.log.emit("restored", {"files": restored})

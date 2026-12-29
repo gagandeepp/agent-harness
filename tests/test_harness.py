@@ -1,6 +1,8 @@
 """The harness internals: the loop's stop conditions, context compaction, notes, resume,
 verification layers, and the trace."""
 
+from contextlib import nullcontext
+
 import pytest
 from conftest import (
     APPROVE, BUG, BUGFIX_TURNS, DONE, FIX_TURNS, REPRODUCE_TURNS, TEST_BUG, ScriptedClient, call, commit, events,
@@ -11,6 +13,7 @@ from factory import verify
 from factory.context import CLEARED, Context, compact
 from factory.events import EventLog
 from factory.loop import Limits, run_agent
+from factory.sandbox import LocalSandbox
 from factory.state import RunState
 from factory.trace import render
 from factory.types import Message, ToolCall, ToolSpec
@@ -163,6 +166,17 @@ def test_a_failure_that_is_not_the_reported_bug_does_not_count_as_reproducing_it
     assert "does not parse" in client.sent[3][0].text  # the second attempt was told why
 
 
+def test_a_file_from_a_rejected_reproduction_is_not_brought_back_later(target_repo, tmp_path):
+    client = ScriptedClient([
+        call("write_file", path="test_wrong.py", content="def broken(:\n"), DONE, say("VERDICT: FAIL\ndoes not parse"),
+        call("run", command="rm test_wrong.py"), *BUGFIX_TURNS,
+    ])
+
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+
+    assert "test_wrong.py" not in git(run.root, "ls-tree", "--name-only", "HEAD")
+
+
 def test_a_test_command_that_times_out_does_not_count_as_reproducing_the_bug(target_repo, tmp_path):
     client = ScriptedClient([
         call("write_file", path="test_bug.py", content="import os\nos._exit(124)\n"), DONE,  # as `timeout` exits
@@ -212,6 +226,30 @@ def test_restoring_the_reproducing_test_never_writes_through_a_link_out_of_the_c
 
     assert (outside / "test_bug.py").read_text() == "precious"
     assert "test_sum" in git(run.root, "show", "HEAD:tests/test_bug.py")
+
+
+def test_a_link_swapped_in_at_the_last_moment_is_caught_because_the_sandbox_is_frozen_first(
+    target_repo, tmp_path, monkeypatch,
+):
+    outside = tmp_path / "outside.py"
+    outside.write_text("precious")
+    test_file = tmp_path / "run" / "workspace" / "test_bug.py"
+
+    def freeze_after_a_swap(sandbox):  # what a process left running by the agent could do
+        if test_file.is_file() and test_file.read_text() == "# gutted":
+            test_file.unlink()
+            test_file.symlink_to(outside)
+        return nullcontext()
+
+    monkeypatch.setattr(LocalSandbox, "paused", freeze_after_a_swap)
+    client = ScriptedClient([
+        *REPRODUCE_TURNS, FIX_TURNS[0], call("write_file", path="test_bug.py", content="# gutted"), DONE, APPROVE,
+    ])
+
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+
+    assert outside.read_text() == "precious"
+    assert "test_sum" in git(run.root, "show", "HEAD:test_bug.py")
 
 
 def test_a_link_left_by_the_reproduce_stage_is_sent_back_and_its_target_is_not_copied(target_repo, tmp_path):

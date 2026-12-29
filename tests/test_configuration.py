@@ -97,6 +97,34 @@ def test_skills_from_the_repo_and_the_config_folder_are_listed_and_loadable(targ
     assert results[2] == "error: ../../../calc.py is outside the skill"
 
 
+def test_a_skill_folder_that_an_agent_turns_into_a_link_does_not_lead_out_of_the_checkout(target_repo, tmp_path):
+    write_skill(target_repo / ".factory" / "skills", "house-style", "Naming rules", "Use snake_case.")
+    commit(target_repo, "add a repo skill")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "key").write_text("s3cret")
+    swap = f"rm -r .factory/skills/house-style && ln -s {outside} .factory/skills/house-style"
+    client = ScriptedClient([
+        call("run", command=swap), *BUGFIX_TURNS[:2],  # the gate sends the link back
+        call("skill", name="house-style", file="key"), call("run", command="rm .factory/skills/house-style"),
+        DONE, *BUGFIX_TURNS[2:],
+    ])
+
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+
+    [result] = [event["result"] for event in events(run, "tool") if event["name"] == "skill"]
+    assert result == "error: key is outside the skill"
+
+
+def test_a_repo_skill_that_links_out_of_the_repository_is_rejected(target_repo, tmp_path):
+    write_skill(tmp_path / "elsewhere", "leaky", "d", "body")
+    (target_repo / ".factory" / "skills").mkdir(parents=True)
+    (target_repo / ".factory" / "skills" / "leaky").symlink_to(tmp_path / "elsewhere" / "leaky")
+
+    with pytest.raises(FactoryError, match="outside the repository"):
+        load_definitions(None, target_repo)
+
+
 def test_delegate_runs_a_subagent_with_its_own_tools_and_model_and_returns_its_answer(target_repo, tmp_path):
     config = tmp_path / "config"
     write_agent(config, "explorer", "description: Finds code\ntools: read_file, search\nmodel: fake:small", "You find code.")

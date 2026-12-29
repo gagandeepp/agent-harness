@@ -1,6 +1,8 @@
 """Where the agent's shell commands and the gates run."""
 
 import subprocess
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 
 COMMAND_TIMEOUT = 900  # seconds
@@ -31,6 +33,9 @@ class LocalSandbox:
         except subprocess.TimeoutExpired:
             return TIMED_OUT, f"timed out after {COMMAND_TIMEOUT}s"
         return done.returncode, done.stdout
+
+    def paused(self) -> AbstractContextManager[None]:
+        return nullcontext()  # nothing to protect: commands already run on the host
 
     def close(self) -> None:
         pass
@@ -79,6 +84,19 @@ class DockerSandbox:
             errors="replace",
         )
         return done.returncode, done.stdout
+
+    @contextmanager
+    def paused(self) -> Iterator[None]:
+        """Freeze the container while the harness itself touches files in the checkout.
+
+        Otherwise a process the agent left running could swap a path for a link that leads out of
+        the checkout, after the harness has checked the path and before it uses it.
+        """
+        subprocess.run(["docker", "pause", self.container], check=True, capture_output=True)
+        try:
+            yield
+        finally:
+            subprocess.run(["docker", "unpause", self.container], check=True, capture_output=True)
 
     def close(self) -> None:
         subprocess.run(["docker", "rm", "-f", self.container], capture_output=True)
