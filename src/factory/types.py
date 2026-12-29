@@ -22,13 +22,18 @@ class Message:
     text: str = ""
     tool_calls: tuple[ToolCall, ...] = ()
     tool_call_id: str = ""  # set when role == "tool"
+    # The adapter's own record of an assistant turn, such as the model's thinking, which it gets back
+    # on replay. It holds only while everything before it is unchanged, so compaction drops it.
+    extra: object = None
 
 
 @dataclass(frozen=True)
 class ModelResponse:
     message: Message
-    input_tokens: int
+    input_tokens: int  # the whole prompt, including what came from a cache
     output_tokens: int
+    cached_tokens: int = 0  # the part of input_tokens that was read from a cache, at a lower price
+    truncated: bool = False  # the reply hit an output limit, so it is no answer and its calls may be incomplete
 
 
 @dataclass(frozen=True)

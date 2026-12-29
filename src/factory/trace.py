@@ -33,9 +33,11 @@ def _line(event: JsonObject) -> str:
         return f"GATE {event['stage']} {'PASS' if event['passed'] else 'FAIL'}{detail}"
     if kind == "model" and event["purpose"] == "act":
         thought = f"  \"{_short(event['thought'], 70)}\"" if event["thought"] else ""
+        cached = f" ({event['cached_tokens']} cached)" if event.get("cached_tokens") else ""
+        cut_off = ", cut off at the output limit" if event.get("truncated") else ""
         return (
-            f"  {event['agent']} step {event['step']}: model call, "
-            f"{event['input_tokens']} in / {event['output_tokens']} out, {event['duration_ms']}ms{thought}"
+            f"  {event['agent']} step {event['step']}: model call, {event['input_tokens']} in{cached} / "
+            f"{event['output_tokens']} out, {event['duration_ms']}ms{cut_off}{thought}"
         )
     if kind == "tool":
         arguments = ", ".join(f"{key}={_short(str(value), 40)!r}" for key, value in event["args"].items())
@@ -61,6 +63,7 @@ def _totals(events: list[JsonObject]) -> str:
             row = totals[event["agent"], event["model"]]
             row["calls"] += 1
             row["input"] += event["input_tokens"]
+            row["cached"] += event.get("cached_tokens", 0)  # runs from before it was logged have none
             row["output"] += event["output_tokens"]
             row["model_ms"] += event["duration_ms"]
         elif event["kind"] == "tool":
@@ -68,9 +71,9 @@ def _totals(events: list[JsonObject]) -> str:
             row["tools"] += 1
             row["tool_errors"] += not event["ok"]
             row["tool_ms"] += event["duration_ms"]
-    header = f"{'agent':<12}{'model':<28}{'calls':>6}{'in tok':>9}{'out tok':>9}{'tools':>7}{'errors':>8}{'model s':>9}{'tool s':>8}"
+    header = f"{'agent':<12}{'model':<28}{'calls':>6}{'in tok':>9}{'cached':>9}{'out tok':>9}{'tools':>7}{'errors':>8}{'model s':>9}{'tool s':>8}"
     rows = [
-        f"{agent:<12}{model:<28}{row['calls']:>6}{row['input']:>9}{row['output']:>9}{row['tools']:>7}"
+        f"{agent:<12}{model:<28}{row['calls']:>6}{row['input']:>9}{row['cached']:>9}{row['output']:>9}{row['tools']:>7}"
         f"{row['tool_errors']:>8}{row['model_ms'] / 1000:>9.1f}{row['tool_ms'] / 1000:>8.1f}"
         for (agent, model), row in totals.items()
     ]

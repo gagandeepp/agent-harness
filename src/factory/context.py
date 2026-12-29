@@ -34,7 +34,8 @@ SUMMARY_SYSTEM = (
 class Context:
     """What the agent sees: its task, a summary of compacted work, and the turns since.
 
-    A turn is one assistant message followed by the results of the tool calls it made.
+    A turn is one assistant message followed by the results of the tool calls it made, or a note
+    from the harness.
     """
 
     def __init__(self, task: str) -> None:
@@ -54,6 +55,9 @@ class Context:
     def add_turn(self, assistant: Message) -> None:
         self.turns.append([assistant])
 
+    def add_note(self, text: str) -> None:
+        self.turns.append([Message("user", text)])
+
     def add_observation(self, result: Message) -> None:
         self.turns[-1].append(result)
 
@@ -65,17 +69,20 @@ def compact(
 
     Returns the tier that ran ("none", "cleared" or "summarised") and the summary call, if one
     was made, so the caller can count its tokens.
+
+    Both tiers change earlier messages, and a model's thinking is only valid after the exact
+    messages that led to it, so they also drop what the adapter recorded with each turn.
     """
     old = context.turns[:-keep_recent]
     if input_tokens <= budget or not old:
         return "none", None
-    recent = context.turns[-keep_recent:]
+    recent = [[replace(message, extra=None) for message in turn] for turn in context.turns[-keep_recent:]]
     # There is no tokenizer here, so calibrate one from the call just made: the model reported
     # how many tokens this exact conversation cost.
     tokens_per_char = input_tokens / _size(context.messages())
 
     cleared = [
-        [replace(message, text=CLEARED) if message.role == "tool" else message for message in turn]
+        [replace(message, text=CLEARED) if message.role == "tool" else replace(message, extra=None) for message in turn]
         for turn in old
     ]
     head = context.messages()[:1]
@@ -91,6 +98,9 @@ def compact(
         [Message("user", f"# The task\n\n{context.task}\n\n{earlier}# Work log to compress\n\n{log}")],
         [],
     )
+    if response.truncated or not response.message.text:  # half a summary would lose the rest of the work
+        context.turns = cleared + recent
+        return "cleared", response
     context.summary = response.message.text
     context.turns = recent
     return "summarised", response
@@ -110,5 +120,7 @@ def _size(messages: list[Message]) -> int:
 def _render(message: Message) -> str:
     if message.role == "tool":
         return f"RESULT: {message.text[:1500]}"
+    if message.role == "user":
+        return f"HARNESS: {message.text}"
     calls = "\n".join(f"CALL: {call.name} {json.dumps(call.args)[:500]}" for call in message.tool_calls)
     return f"AGENT: {message.text}\n{calls}".strip()

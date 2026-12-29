@@ -53,9 +53,12 @@ def to_payload(
 
 
 def parse_response(data: JsonObject) -> ModelResponse:
-    message = data["choices"][0]["message"]
+    choice = data["choices"][0]
+    message = choice["message"]
+    truncated = choice.get("finish_reason") == "length"
     calls = []
-    for call in message.get("tool_calls") or []:
+    # The arguments of a call that was cut off are usually not valid JSON.
+    for call in [] if truncated else message.get("tool_calls") or []:
         raw = call["function"]["arguments"]
         try:
             args = json.loads(raw)
@@ -67,6 +70,8 @@ def parse_response(data: JsonObject) -> ModelResponse:
         Message("assistant", message.get("content") or "", tuple(calls)),
         usage["prompt_tokens"],
         usage["completion_tokens"],
+        cached_tokens=(usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0,
+        truncated=truncated,
     )
 
 

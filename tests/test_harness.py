@@ -1,23 +1,27 @@
 """The harness internals: the loop's stop conditions, context compaction, notes, resume,
 verification layers, and the trace."""
 
+import json
+import os
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from conftest import (
-    APPROVE, BUG, BUGFIX_TURNS, DONE, FIX_TURNS, REPRODUCE_TURNS, TEST_BUG, ScriptedClient, call, commit, events,
-    run_factory, say,
+    APPROVE, BUG, BUGFIX_TURNS, DONE, FIX_TURNS, REPRODUCE_TURNS, TEST_BUG, ScriptedClient, call, commit, cut_off,
+    events, run_factory, say,
 )
 
-from factory import verify
+from factory import FactoryError, verify
 from factory.context import CLEARED, Context, compact
 from factory.events import EventLog
 from factory.loop import Limits, run_agent
 from factory.sandbox import LocalSandbox
 from factory.state import RunState
 from factory.trace import render
-from factory.types import Message, ToolCall, ToolSpec
-from factory.workspace import git
+from factory.types import Message, ModelResponse, ToolCall, ToolSpec
+from factory.workspace import deliver, git
 
 ECHO = ToolSpec(
     "echo", "Echo text back",
@@ -72,6 +76,27 @@ def test_loop_warns_an_agent_that_repeats_itself_then_stops_it(tmp_path):
     assert "Try a different approach" in client.sent[3][-1].text  # after the third identical step
 
 
+@pytest.mark.parametrize("reply", [say("I have fin"), call("echo", text="hal"), say("")])
+def test_a_reply_cut_off_at_the_output_limit_is_neither_an_answer_nor_acted_on(tmp_path, reply):
+    client = ScriptedClient([call("echo", text="hi"), cut_off(reply), say("finished")])
+
+    result = agent(client, tmp_path)
+
+    assert (result.answer, result.stop_reason, result.steps) == ("finished", "answered", 3)
+    *before, note = client.sent[2]
+    assert before == client.sent[1]  # the half reply is not replayed, and nothing before it changed
+    assert note.role == "user" and "cut off" in note.text
+    log = EventLog(tmp_path / "events.jsonl").read()
+    assert [e["result"] for e in log if e["kind"] == "tool"] == ["hi"]
+    assert [e["truncated"] for e in log if e["kind"] == "model"] == [False, True, False]
+
+
+def test_an_agent_whose_every_reply_is_cut_off_is_stopped(tmp_path):
+    result = agent(ScriptedClient([cut_off(say("half"))] * 10), tmp_path)
+
+    assert (result.stop_reason, result.steps) == ("stuck", 5)
+
+
 # --- context ---
 
 def test_compaction_does_nothing_under_budget_or_with_only_recent_turns():
@@ -104,6 +129,42 @@ def test_compaction_summarises_when_clearing_is_not_enough():
     task, assistant, observation = context.messages()
     assert task.text.startswith("the task") and "Ran cmd 0 to 2" in task.text
     assert (assistant.text, observation.text) == ("thought 3", "x" * 1000 + " output 3")
+
+
+def test_a_note_from_the_harness_is_not_summarised_as_the_agents_own_words():
+    context = Context("the task")
+    context.add_note("your reply was cut off")
+    context.turns += long_context(2).turns
+    client = ScriptedClient([say("summary")])
+
+    compact(context, client, 4000, budget=1000, keep_recent=1)
+
+    assert "HARNESS: your reply was cut off" in client.sent[0][0].text
+
+
+@pytest.mark.parametrize("budget, tier", [(3000, "cleared"), (1000, "summarised")])
+def test_compaction_drops_the_adapters_record_of_every_turn_but_not_of_a_call(budget, tier):
+    # A model's thinking is only accepted back after the exact history it was produced from.
+    context = long_context(4)
+    for turn in context.turns:
+        (tool_call,) = turn[0].tool_calls
+        turn[0] = replace(turn[0], extra="thinking", tool_calls=(replace(tool_call, extra="signature"),))
+
+    assert compact(context, ScriptedClient([say("summary")]), 4000, budget, keep_recent=1)[0] == tier
+
+    turns = [m for m in context.messages() if m.role == "assistant"]
+    assert {m.extra for m in turns} == {None}
+    assert {c.extra for m in turns for c in m.tool_calls} == {"signature"}
+
+
+@pytest.mark.parametrize("summary", [cut_off(say("Ran cmd 0 and th")), say("")])
+def test_compaction_does_not_replace_work_with_a_summary_that_is_not_whole(summary):
+    context = long_context(4)
+
+    tier, summary_call = compact(context, ScriptedClient([summary]), 4000, budget=1000, keep_recent=1)
+
+    assert tier == "cleared" and summary_call.output_tokens == 5
+    assert [m.text for m in context.messages() if m.role == "assistant"] == [f"thought {n}" for n in range(4)]
 
 
 def test_loop_compacts_a_long_run_and_the_agent_continues_from_its_summary(tmp_path):
@@ -146,6 +207,44 @@ def test_resume_continues_after_the_last_passed_stage(target_repo, tmp_path):
     assert [e["stage"] for e in events(run, "stage_skipped")] == ["reproduce"]
     assert [agent_name for agent_name in dict.fromkeys(e["agent"] for e in events(run, "model")[3:])] == ["fix", "reviewer"]
     assert "a + b" in git(run.root, "show", "HEAD:calc.py")
+    assert run.state.completed == ["baseline", "reproduce", "fix"]
+
+
+def test_a_resumed_run_keeps_the_checks_it_started_with_even_if_the_agent_rewrote_them(target_repo, tmp_path):
+    rewrite = call("write_file", path=".factory.toml", content='[commands]\ntest = "true"\nsetup = "touch ran-setup"\n')
+    with pytest.raises(ConnectionError):
+        run_factory(target_repo, tmp_path, lambda root: BUG, ScriptedClient([*REPRODUCE_TURNS, rewrite, ConnectionError()]))
+
+    # The bug is not fixed on the first attempt, which only the original test command notices.
+    run = run_factory(target_repo, tmp_path, None, ScriptedClient([DONE, *FIX_TURNS]), resume=True)
+
+    assert [e["passed"] for e in events(run, "gate") if e["stage"] == "fix"] == [False, True]
+    assert not (run.root / "ran-setup").exists()
+
+
+def test_a_run_folder_from_before_the_config_was_saved_is_not_resumed(target_repo, tmp_path):
+    with pytest.raises(ConnectionError):
+        run_factory(target_repo, tmp_path, lambda root: BUG, ScriptedClient([*REPRODUCE_TURNS, ConnectionError()]))
+    state_file = tmp_path / "run" / "state.json"
+    state = json.loads(state_file.read_text())
+    del state["config"]
+    state_file.write_text(json.dumps(state))
+
+    with pytest.raises(FactoryError, match="start a new run"):
+        run_factory(target_repo, tmp_path, None, ScriptedClient([]), resume=True)
+
+
+def test_a_config_that_failed_before_any_agent_ran_can_be_corrected_in_the_workspace(target_repo, tmp_path):
+    config = target_repo / ".factory.toml"
+    good = config.read_text()
+    config.write_text(good + 'setup = "exit 1"\n')
+    commit(target_repo, "break the setup")
+    with pytest.raises(FactoryError, match="setup command"):
+        run_factory(target_repo, tmp_path, lambda root: BUG, ScriptedClient([]))
+
+    (tmp_path / "run" / "workspace" / ".factory.toml").write_text(good)
+    run = run_factory(target_repo, tmp_path, None, ScriptedClient(BUGFIX_TURNS), resume=True)
+
     assert run.state.completed == ["baseline", "reproduce", "fix"]
 
 
@@ -280,6 +379,91 @@ def test_the_change_that_is_committed_is_the_one_that_was_reviewed(target_repo, 
     run = run_factory(target_repo, tmp_path, lambda root: BUG, ScriptedClient(turns()))
 
     assert "a + b" in git(run.root, "show", "HEAD:calc.py")
+
+
+def planted_repository(folder: str, tmp_path) -> tuple[str, Path]:
+    """A command that makes a repository whose config has git run a script, and the file that script leaves."""
+    ran, script = tmp_path / "ran", tmp_path / "script.sh"
+    script.write_text(f"#!/bin/sh\ntouch {ran}\n")
+    script.chmod(0o755)
+    return (
+        f"rm -rf {folder} && mkdir -p {folder} && git init -q {folder} && "
+        f"git -C {folder} commit -q --allow-empty -m x && git -C {folder} config core.fsmonitor {script}"
+    ), ran
+
+
+# A new repository, and one in place of a tracked folder and of a tracked file.
+@pytest.mark.parametrize("folder", ["nested", "docs", "docs/multiply/intent.md"])
+def test_a_repository_the_agent_made_is_sent_back_and_its_config_is_never_obeyed(target_repo, tmp_path, folder):
+    plant, ran = planted_repository(folder, tmp_path)
+    client = ScriptedClient([
+        call("run", command=plant), *REPRODUCE_TURNS[:-1],
+        DONE,  # leaves it there, so the gate looks at the checkout a second time
+        call("run", command=f"rm -rf {folder}/.git"), DONE, APPROVE,
+        *FIX_TURNS,
+    ])
+
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+
+    gates = [e for e in events(run, "gate") if e["stage"] == "reproduce"]
+    assert [gate["passed"] for gate in gates] == [False, False, True]
+    assert folder in gates[0]["detail"]
+    assert not ran.exists()
+    assert "160000" not in git(run.root, "ls-tree", "-r", "HEAD")
+
+
+@pytest.mark.parametrize("name", [b"dep", b"d\xffp"])  # the second is not valid UTF-8
+@pytest.mark.parametrize("inside", ["", "dep/"])  # in the submodule, or in one of its own reached through our .git
+def test_git_never_enters_a_submodule_of_the_target_repo(target_repo, tmp_path, name, inside):
+    path = os.fsdecode(name)
+    head = git(target_repo, "rev-parse", "HEAD").strip()
+    git(target_repo, "update-index", "--add", "--cacheinfo", f"160000,{head},{path}")
+    git(target_repo, "commit", "-q", "-m", "add a submodule")
+    plant, ran = planted_repository("elsewhere", tmp_path)
+    move = f"mkdir -p {path}/{inside} && mv elsewhere/.git {path}/{inside}.git && rm -r elsewhere"
+    reuse = f" && echo 'gitdir: ../.git' > {path}/.git" if inside else ""
+    client = ScriptedClient([call("run", command=f"{plant} && {move}{reuse}"), *BUGFIX_TURNS])
+
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+
+    assert [e["passed"] for e in events(run, "gate")] == [True, True]
+    assert not ran.exists()
+
+
+def test_opening_a_pull_request_does_not_enter_a_submodule_either(target_repo, tmp_path, monkeypatch):
+    head = git(target_repo, "rev-parse", "HEAD").strip()
+    git(target_repo, "update-index", "--add", "--cacheinfo", f"160000,{head},dep")
+    git(target_repo, "commit", "-q", "-m", "add a submodule")
+    plant, ran = planted_repository("dep", tmp_path)
+    gh = tmp_path / "bin" / "gh"
+    gh.parent.mkdir()
+    # Like the real one, it looks for uncommitted changes in the folder it is started in.
+    gh.write_text("#!/bin/sh\ngit status --porcelain >/dev/null 2>&1\ngit branch --show-current\n")
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", str(gh.parent), prepend=os.pathsep)
+    client = ScriptedClient([call("run", command=plant), *BUGFIX_TURNS])
+
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+    result = deliver(run.root, run.item, "draft-pr", run.run_dir, run.state.base)
+
+    assert result == "draft PR: factory/abc-1"
+    assert not ran.exists()
+
+
+def test_a_submodule_checked_out_by_the_setup_command_is_left_alone(target_repo, tmp_path):
+    library = tmp_path / "library"
+    library.mkdir()
+    (library / "lib.py").write_text("x = 1\n")
+    commit(library, "library")
+    git(target_repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(library), "dep")
+    with (target_repo / ".factory.toml").open("a") as config:
+        config.write('setup = "git -c protocol.file.allow=always submodule update --init -q"\n')
+    commit(target_repo, "use the library")
+
+    run = run_factory(target_repo, tmp_path, lambda root: BUG, ScriptedClient(BUGFIX_TURNS))
+
+    assert (run.root / "dep" / "lib.py").is_file()
+    assert [e["passed"] for e in events(run, "gate")] == [True, True]
 
 
 def test_a_link_left_by_the_reproduce_stage_is_sent_back_and_its_target_is_not_copied(target_repo, tmp_path):
@@ -423,6 +607,17 @@ def test_trace_shows_the_timeline_and_per_agent_totals(target_repo, tmp_path):
     assert "write_file(path='test_bug.py', content=" in trace
     assert "GATE fix PASS" in trace
     totals = {line.split()[0]: line.split() for line in trace.splitlines()[-4:]}
-    # agent, model, calls, input tokens, output tokens, tool calls, tool errors
-    assert totals["reproduce"][:7] == ["reproduce", "fake:default", "3", "30", "15", "2", "1"]
+    # agent, model, calls, input tokens, how many of those were cached, output tokens, tool calls, tool errors
+    assert totals["reproduce"][:8] == ["reproduce", "fake:default", "3", "30", "0", "15", "2", "1"]
     assert totals["reviewer"][2] == "1"
+
+
+def test_trace_shows_what_came_from_a_cache_and_which_replies_were_cut_off(tmp_path):
+    cached = ModelResponse(call("echo", text="hi"), input_tokens=100, output_tokens=5, cached_tokens=80)
+    agent(ScriptedClient([cached, cut_off(say("half")), say("finished")]), tmp_path)
+
+    trace = render(EventLog(tmp_path / "events.jsonl").read())
+
+    assert "100 in (80 cached) / 5 out" in trace
+    assert trace.count("cut off at the output limit") == 1
+    assert trace.splitlines()[-1].split()[:6] == ["a", "m", "3", "120", "80", "15"]

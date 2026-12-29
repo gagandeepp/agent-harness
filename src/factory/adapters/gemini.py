@@ -73,12 +73,13 @@ def to_config(system: str, tools: list[ToolSpec]) -> types.GenerateContentConfig
 
 def parse_response(response: types.GenerateContentResponse) -> ModelResponse:
     candidate = response.candidates[0] if response.candidates else None
-    if candidate is None or candidate.content is None:
+    truncated = candidate is not None and candidate.finish_reason == types.FinishReason.MAX_TOKENS
+    if candidate is None or (candidate.content is None and not truncated):
         reason = candidate.finish_reason if candidate else response.prompt_feedback
         raise FactoryError(f"Gemini returned no content: {reason}")
     text = ""
     calls = []
-    for part in candidate.content.parts or []:
+    for part in (candidate.content.parts if candidate.content else None) or []:
         if part.function_call:
             call = part.function_call
             # Gemini may send no id, and the loop pairs results to calls by id.
@@ -93,6 +94,8 @@ def parse_response(response: types.GenerateContentResponse) -> ModelResponse:
         Message("assistant", text, tuple(calls)),
         (usage.prompt_token_count or 0) if usage else 0,
         ((usage.candidates_token_count or 0) + (usage.thoughts_token_count or 0)) if usage else 0,
+        cached_tokens=(usage.cached_content_token_count or 0) if usage else 0,
+        truncated=truncated,
     )
 
 

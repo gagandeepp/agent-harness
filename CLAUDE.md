@@ -11,7 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Commands
 
 ```sh
-uv run --extra dev pytest                      # whole suite, about 78 tests
+uv run --extra dev pytest                      # whole suite, about 114 tests
 uv run --extra dev pytest tests/test_harness.py::test_resume_continues_after_the_last_passed_stage
 uv run --extra dev pytest -k "reviewer"        # by name
 pip install -e ".[dev]"                        # alternative to uv; then run `pytest` and `factory`
@@ -47,7 +47,7 @@ Run the agent, then run the stage's gate from `verify.py`. If the gate fails, st
 - **The agent's claim to be finished is never a check.** A stop reason of `step_limit`, `token_budget` or `stuck` is not a failure either; the gate alone decides.
 - **Tool errors are observations, not exceptions.** Tools raise `ToolError`; `loop._call_tool` turns failures into a result starting with `error:` for the model to read.
 - **Every agent starts with an empty conversation**, including retries and subagents. The only thing that crosses contexts is `notes.md`, written by the `remember` tool and appended to each later agent's task in `runtime.run_named_agent`.
-- **Repo config and definitions are read once in `open_run`, before any agent runs**, so an agent cannot rewrite its own gates. For the same reason the target repo may contribute skills (`.factory/skills/`) but never agents or MCP servers.
+- **Repo config and definitions are read in `open_run`, before any agent runs**, so an agent cannot rewrite its own gates. The config is saved in `state.json` with the baseline checkpoint, and a resumed run uses that copy, not the file in the workspace. For the same reason the target repo may contribute skills (`.factory/skills/`) but never agents or MCP servers.
 - **Allowlists fail loudly.** In `runtime._select`, a tool, skill or subagent name without a wildcard that matches nothing raises `FactoryError`. `open_run` assembles every agent up front so this happens before any model call.
 - **Delegation is one level deep.** `_assemble` withholds the `delegate` tool from a subagent.
 - **`events.jsonl` is the only log.** Anything the harness does goes through `EventLog.emit`; `trace.py` and the eval scorecards are built from that file alone.

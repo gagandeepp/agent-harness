@@ -1,12 +1,15 @@
 """Anthropic Messages API adapter, on the official `anthropic` SDK."""
 
-from anthropic import Anthropic, AnthropicError
+from anthropic import Anthropic
+from anthropic.types import Message as Reply
 
 from factory import FactoryError, require_env
 from factory.types import JsonObject, Message, ModelResponse, ToolCall, ToolSpec
 
-MAX_OUTPUT_TOKENS = 8192
+MAX_OUTPUT_TOKENS = 64_000  # the model's thinking counts towards this as well as its reply
 TIMEOUT_SECONDS = 600
+STREAM_ATTEMPTS = 3
+CUT_OFF = ("max_tokens", "model_context_window_exceeded")
 
 
 def to_payload(
@@ -26,14 +29,7 @@ def to_payload(
             else:
                 out.append({"role": "user", "content": [block]})
         elif message.role == "assistant":
-            content: list[JsonObject] = []
-            if message.text:
-                content.append({"type": "text", "text": message.text})
-            for call in message.tool_calls:
-                content.append(
-                    {"type": "tool_use", "id": call.id, "name": call.name, "input": call.args}
-                )
-            out.append({"role": "assistant", "content": content})
+            out.append({"role": "assistant", "content": message.extra or _content(message)})
         else:
             out.append({"role": "user", "content": message.text})
     payload: JsonObject = {
@@ -47,20 +43,35 @@ def to_payload(
             {"name": tool.name, "description": tool.description, "input_schema": tool.parameters}
             for tool in tools
         ]
+        # Each step resends the conversation so far, so have it cached. A call without tools is not
+        # one of a series, and writing a cache that nothing reads costs extra.
+        payload["cache_control"] = {"type": "ephemeral"}
     return payload
 
 
-def parse_response(data: JsonObject) -> ModelResponse:
-    text = ""
-    calls = []
-    for block in data["content"]:
-        if block["type"] == "text":
-            text += block["text"]
-        elif block["type"] == "tool_use":
-            calls.append(ToolCall(block["id"], block["name"], block["input"]))
-    usage = data["usage"]
+def _content(message: Message) -> list[JsonObject]:
+    text = [{"type": "text", "text": message.text}] if message.text else []
+    return text + [
+        {"type": "tool_use", "id": call.id, "name": call.name, "input": call.args}
+        for call in message.tool_calls
+    ]
+
+
+def parse_response(reply: Reply) -> ModelResponse:
+    text = "".join(block.text for block in reply.content if block.type == "text")
+    calls = tuple(
+        ToolCall(block.id, block.name, block.input) for block in reply.content if block.type == "tool_use"
+    )
+    usage = reply.usage
+    cached = usage.cache_read_input_tokens or 0
     return ModelResponse(
-        Message("assistant", text, tuple(calls)), usage["input_tokens"], usage["output_tokens"]
+        # The content goes back as it came: the API wants the thinking in it unchanged.
+        Message("assistant", text, calls, extra=reply.content),
+        # The API's own input_tokens leaves out what was read from or written to the cache.
+        input_tokens=usage.input_tokens + (usage.cache_creation_input_tokens or 0) + cached,
+        output_tokens=usage.output_tokens,
+        cached_tokens=cached,
+        truncated=reply.stop_reason in CUT_OFF,
     )
 
 
@@ -72,9 +83,26 @@ class AnthropicClient:
     def complete(
         self, system: str, messages: list[Message], tools: list[ToolSpec]
     ) -> ModelResponse:
-        payload = to_payload(self.model, system, messages, tools)
         try:
-            response = self.client.messages.create(**payload)
-        except AnthropicError as error:
+            reply = self._stream(to_payload(self.model, system, messages, tools))
+        # Broad because errors while a reply streams in come from the SDK's HTTP library, unwrapped.
+        except Exception as error:
             raise FactoryError(f"the call to anthropic:{self.model} failed: {error}") from error
-        return parse_response(response.model_dump())
+        if reply.stop_reason == "refusal":
+            why = reply.stop_details
+            detail = f" ({why.category}): {why.explanation}" if why else ""
+            raise FactoryError(f"anthropic:{self.model} declined the request{detail}")
+        return parse_response(reply)
+
+    def _stream(self, payload: JsonObject) -> Reply:
+        """Send one request. The reply is streamed because the SDK refuses to ask for long ones otherwise."""
+        for attempt in range(1, STREAM_ATTEMPTS + 1):
+            with self.client.messages.stream(**payload) as stream:  # the SDK retries failures up to here
+                try:
+                    reply = stream.get_final_message()
+                    if reply.stop_reason is None:
+                        raise ConnectionError("the reply ended before it was complete")
+                    return reply
+                except Exception:
+                    if attempt == STREAM_ATTEMPTS:
+                        raise

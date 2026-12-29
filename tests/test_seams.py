@@ -45,12 +45,30 @@ def test_anthropic_payload_merges_tool_results_into_one_user_turn():
     assert [b["type"] for b in payload["messages"][1]["content"]] == ["text", "tool_use", "tool_use"]
     assert [b["tool_use_id"] for b in payload["messages"][2]["content"]] == ["c1", "c2"]
 
-    response = anthropic.parse_response({
-        "content": [{"type": "text", "text": "ok"}, {"type": "tool_use", "id": "t1", "name": "run", "input": {"command": "ls"}}],
-        "usage": {"input_tokens": 7, "output_tokens": 3},
+
+
+def test_openai_marks_a_cut_off_reply_even_when_its_tool_call_is_not_valid_json():
+    response = openai_compat.parse_response({
+        "choices": [{"finish_reason": "length", "message": {"content": None, "tool_calls": [
+            {"id": "c9", "type": "function", "function": {"name": "run", "arguments": '{"comma'}}
+        ]}}],
+        "usage": {"prompt_tokens": 7, "completion_tokens": 3, "prompt_tokens_details": {"cached_tokens": 4}},
     })
-    assert response.message.text == "ok"
-    assert response.message.tool_calls == (ToolCall("t1", "run", {"command": "ls"}),)
+
+    assert (response.truncated, response.message.tool_calls) == (True, ())
+    assert (response.input_tokens, response.cached_tokens) == (7, 4)
+
+
+# Thinking counts towards the limit, so the reply can be cut off before it has any content.
+@pytest.mark.parametrize("content", [None, genai_types.Content(role="model", parts=[genai_types.Part(text="hal")])])
+def test_gemini_marks_a_cut_off_reply(content):
+    response = gemini.parse_response(genai_types.GenerateContentResponse(
+        candidates=[genai_types.Candidate(content=content, finish_reason=genai_types.FinishReason.MAX_TOKENS)],
+        usage_metadata=genai_types.GenerateContentResponseUsageMetadata(prompt_token_count=7, cached_content_token_count=4),
+    ))
+
+    assert response.truncated is True
+    assert (response.input_tokens, response.cached_tokens) == (7, 4)
 
 
 def test_gemini_contents_answer_by_function_name_in_one_user_turn():

@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from factory.intake import WorkItem
+from factory.repo_config import RepoConfig
 
 
 @dataclass
@@ -16,6 +17,8 @@ class RunState:
     item: WorkItem
     completed: list[str] = field(default_factory=list)  # checkpoints passed, in order
     base: str = ""  # the commit the work started from; "" in run folders older than this field
+    # The commands and image in force. First saved with the baseline, so before any agent has run.
+    config: RepoConfig | None = None
 
     def save(self, path: Path) -> None:
         path.write_text(json.dumps(asdict(self), indent=2))
@@ -23,4 +26,5 @@ class RunState:
     @staticmethod
     def load(path: Path) -> "RunState":
         data = json.loads(path.read_text())
-        return RunState(WorkItem(**data["item"]), data["completed"], data.get("base", ""))
+        config = RepoConfig(**data["config"]) if data.get("config") else None
+        return RunState(WorkItem(**data["item"]), data["completed"], data.get("base", ""), config)
