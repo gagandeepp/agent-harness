@@ -9,7 +9,7 @@ from conftest import (
     run_factory, say,
 )
 
-from factory import verify
+from factory import FactoryError, verify
 from factory.context import CLEARED, Context, compact
 from factory.events import EventLog
 from factory.loop import Limits, run_agent
@@ -146,6 +146,32 @@ def test_resume_continues_after_the_last_passed_stage(target_repo, tmp_path):
     assert [e["stage"] for e in events(run, "stage_skipped")] == ["reproduce"]
     assert [agent_name for agent_name in dict.fromkeys(e["agent"] for e in events(run, "model")[3:])] == ["fix", "reviewer"]
     assert "a + b" in git(run.root, "show", "HEAD:calc.py")
+    assert run.state.completed == ["baseline", "reproduce", "fix"]
+
+
+def test_a_resumed_run_keeps_the_checks_it_started_with_even_if_the_agent_rewrote_them(target_repo, tmp_path):
+    rewrite = call("write_file", path=".factory.toml", content='[commands]\ntest = "true"\nsetup = "touch ran-setup"\n')
+    with pytest.raises(ConnectionError):
+        run_factory(target_repo, tmp_path, lambda root: BUG, ScriptedClient([*REPRODUCE_TURNS, rewrite, ConnectionError()]))
+
+    # The bug is not fixed on the first attempt, which only the original test command notices.
+    run = run_factory(target_repo, tmp_path, None, ScriptedClient([DONE, *FIX_TURNS]), resume=True)
+
+    assert [e["passed"] for e in events(run, "gate") if e["stage"] == "fix"] == [False, True]
+    assert not (run.root / "ran-setup").exists()
+
+
+def test_a_config_that_failed_before_any_agent_ran_can_be_corrected_in_the_workspace(target_repo, tmp_path):
+    config = target_repo / ".factory.toml"
+    good = config.read_text()
+    config.write_text(good + 'setup = "exit 1"\n')
+    commit(target_repo, "break the setup")
+    with pytest.raises(FactoryError, match="setup command"):
+        run_factory(target_repo, tmp_path, lambda root: BUG, ScriptedClient([]))
+
+    (tmp_path / "run" / "workspace" / ".factory.toml").write_text(good)
+    run = run_factory(target_repo, tmp_path, None, ScriptedClient(BUGFIX_TURNS), resume=True)
+
     assert run.state.completed == ["baseline", "reproduce", "fix"]
 
 

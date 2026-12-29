@@ -71,8 +71,9 @@ def open_run(
         raise FactoryError(f"{run_dir} is not a run folder")
     state = RunState.load(run_dir / "state.json")
     root = (run_dir / "workspace").resolve()
-    # Both are read once, before any agent can touch the repo, so an agent cannot redefine its own gates.
-    config = load_repo_config(root)
+    # An agent must not redefine its own gates, so the repo's config is read only until the baseline
+    # passes. A resumed run takes it from the state, because by then an agent may have edited the file.
+    config = state.config = state.config or load_repo_config(root)
     definitions = load_definitions(config_dir, root)
     if use_docker and not config.image:
         raise FactoryError("no sandbox image: set [sandbox] image in .factory.toml, or pass --no-sandbox")
