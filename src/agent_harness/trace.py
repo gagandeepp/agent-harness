@@ -8,7 +8,7 @@ compaction, stop, and gate. `render` prints it as a timeline followed by per-age
 from collections import defaultdict
 from datetime import datetime
 
-from factory.types import JsonObject
+from agent_harness.types import JsonObject
 
 
 def render(events: list[JsonObject]) -> str:

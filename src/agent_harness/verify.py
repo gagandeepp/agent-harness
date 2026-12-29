@@ -19,10 +19,10 @@ import re
 import shutil
 from pathlib import Path
 
-from factory.runtime import Run, run_named_agent
-from factory.sandbox import TIMED_OUT
-from factory.tools import truncate
-from factory.workspace import diff, git, git_paths
+from agent_harness.runtime import Run, run_named_agent
+from agent_harness.sandbox import TIMED_OUT
+from agent_harness.tools import truncate
+from agent_harness.workspace import diff, git, git_paths
 
 MAX_DIFF = 200_000  # characters, roughly 60k tokens: half the default context budget
 # A pass counts only at the very start of the reply, allowing for markdown: further down it may be a

@@ -13,10 +13,10 @@ import threading
 from functools import partial
 from pathlib import Path
 
-from factory import FactoryError
-from factory.definitions import McpServerDef
-from factory.tools import ToolError, truncate
-from factory.types import JsonObject, ToolSpec
+from agent_harness import HarnessError
+from agent_harness.definitions import McpServerDef
+from agent_harness.tools import ToolError, truncate
+from agent_harness.types import JsonObject, ToolSpec
 
 PROTOCOL_VERSION = "2025-06-18"
 REPLY_TIMEOUT = 120  # seconds
@@ -38,7 +38,7 @@ class McpServer:
             )
         except OSError as error:
             self._stderr.close()
-            raise FactoryError(f"MCP server '{self.name}' could not start: {error}") from error
+            raise HarnessError(f"MCP server '{self.name}' could not start: {error}") from error
         self._lines: queue.Queue[str | None] = queue.Queue()
         threading.Thread(target=self._pump, daemon=True).start()
         self._last_id = 0
@@ -48,13 +48,13 @@ class McpServer:
                 {
                     "protocolVersion": PROTOCOL_VERSION,
                     "capabilities": {},
-                    "clientInfo": {"name": "software-factory", "version": "0.1.0"},
+                    "clientInfo": {"name": "agent-harness", "version": "0.1.0"},
                 },
             )
             self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        except (FactoryError, ToolError) as error:
+        except (HarnessError, ToolError) as error:
             self.close()
-            raise FactoryError(f"MCP server '{self.name}' failed its handshake: {error}") from error
+            raise HarnessError(f"MCP server '{self.name}' failed its handshake: {error}") from error
 
     def tools(self) -> list[ToolSpec]:
         """The server's tools, named mcp__<server>__<tool>."""
@@ -103,7 +103,7 @@ class McpServer:
             self._process.stdin.write(json.dumps(message) + "\n")
             self._process.stdin.flush()
         except OSError as error:
-            raise FactoryError(f"MCP server '{self.name}' has exited; see {self._stderr_log}") from error
+            raise HarnessError(f"MCP server '{self.name}' has exited; see {self._stderr_log}") from error
 
     def _request(self, method: str, params: JsonObject) -> JsonObject:
         self._last_id += 1
@@ -113,11 +113,11 @@ class McpServer:
             try:
                 line = self._lines.get(timeout=REPLY_TIMEOUT)
             except queue.Empty:
-                raise FactoryError(
+                raise HarnessError(
                     f"MCP server '{self.name}' did not answer {method} within {REPLY_TIMEOUT}s"
                 ) from None
             if line is None:
-                raise FactoryError(f"MCP server '{self.name}' has exited; see {self._stderr_log}")
+                raise HarnessError(f"MCP server '{self.name}' has exited; see {self._stderr_log}")
             try:
                 message = json.loads(line)
             except json.JSONDecodeError:

@@ -5,9 +5,9 @@ feedback. Every passed stage is a checkpoint, so an interrupted run resumes afte
 from collections.abc import Callable
 from pathlib import Path
 
-from factory import FactoryError
-from factory.runtime import Run, run_named_agent
-from factory.verify import approved, bug_fixed, bug_reproduced, checks_pass, feature_done
+from agent_harness import HarnessError
+from agent_harness.runtime import Run, run_named_agent
+from agent_harness.verify import approved, bug_fixed, bug_reproduced, checks_pass, feature_done
 
 MAX_ATTEMPTS = 3
 
@@ -53,7 +53,7 @@ def _stage(run: Run, name: str, gate: Gate, extra: str = "") -> None:
         if not feedback:
             _checkpoint(run, name)
             return
-    raise FactoryError(f"stage '{name}' failed its gate {MAX_ATTEMPTS} times:\n{feedback}")
+    raise HarnessError(f"stage '{name}' failed its gate {MAX_ATTEMPTS} times:\n{feedback}")
 
 
 def _require_green_baseline(run: Run) -> None:
@@ -62,7 +62,7 @@ def _require_green_baseline(run: Run) -> None:
         return
     failure = checks_pass(run)
     if failure:
-        raise FactoryError(
+        raise HarnessError(
             f"the checks are red before any change, so they cannot gate the work:\n{failure}"
         )
     _checkpoint(run, "baseline")

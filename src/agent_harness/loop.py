@@ -10,11 +10,11 @@ itself, and compaction when the conversation outgrows the context window.
 import time
 from dataclasses import dataclass
 
-from factory.context import Context, compact
-from factory.events import EventLog
-from factory.model import ModelClient
-from factory.tools import ToolError
-from factory.types import AgentResult, JsonObject, Message, ToolCall, ToolSpec
+from agent_harness.context import Context, compact
+from agent_harness.events import EventLog
+from agent_harness.model import ModelClient
+from agent_harness.tools import ToolError
+from agent_harness.types import AgentResult, JsonObject, Message, ToolCall, ToolSpec
 
 STUCK_NUDGE = 2  # identical consecutive steps before the agent is told so
 STUCK_STOP = 4  # identical consecutive steps before the loop gives up

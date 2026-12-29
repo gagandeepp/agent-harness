@@ -6,19 +6,19 @@ from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path
 
-from factory import FactoryError
-from factory.definitions import AgentDef, Definitions, Skill, load_definitions
-from factory.events import EventLog
-from factory.intake import WorkItem
-from factory.loop import Limits, run_agent
-from factory.mcp import McpServer
-from factory.model import ModelClient
-from factory.repo_config import RepoConfig, load_repo_config
-from factory.sandbox import DockerSandbox, LocalSandbox, Sandbox
-from factory.state import RunState
-from factory.tools import ToolError, build_tools
-from factory.types import AgentResult, ToolSpec
-from factory.workspace import clone, git, start_branch
+from agent_harness import HarnessError
+from agent_harness.definitions import AgentDef, Definitions, Skill, load_definitions
+from agent_harness.events import EventLog
+from agent_harness.intake import WorkItem
+from agent_harness.loop import Limits, run_agent
+from agent_harness.mcp import McpServer
+from agent_harness.model import ModelClient
+from agent_harness.repo_config import RepoConfig, load_repo_config
+from agent_harness.sandbox import DockerSandbox, LocalSandbox, Sandbox
+from agent_harness.state import RunState
+from agent_harness.tools import ToolError, build_tools
+from agent_harness.types import AgentResult, ToolSpec
+from agent_harness.workspace import clone, git, start_branch
 
 
 @dataclass(frozen=True)
@@ -68,17 +68,17 @@ def open_run(
 ) -> Iterator[Run]:
     """Attach to a run folder, new or interrupted, and start its sandbox and MCP servers."""
     if not (run_dir / "state.json").is_file():
-        raise FactoryError(f"{run_dir} is not a run folder")
+        raise HarnessError(f"{run_dir} is not a run folder")
     state = RunState.load(run_dir / "state.json")
     root = (run_dir / "workspace").resolve()
     # An agent must not redefine its own gates, so the repo's config is read only until the baseline
     # passes. A resumed run takes it from the state, because by then an agent may have edited the file.
     if state.completed and not state.config:
-        raise FactoryError(f"{run_dir} was made by an older version that did not save its config; start a new run")
+        raise HarnessError(f"{run_dir} was made by an older version that did not save its config; start a new run")
     config = state.config = state.config or load_repo_config(root)
     definitions = load_definitions(config_dir, root)
     if use_docker and not config.image:
-        raise FactoryError("no sandbox image: set [sandbox] image in .factory.toml, or pass --no-sandbox")
+        raise HarnessError("no sandbox image: set [sandbox] image in .agent-harness.toml, or pass --no-sandbox")
     log = EventLog(run_dir / "events.jsonl")
 
     def log_stop(kind: object, error: BaseException | None, trace: object) -> None:
@@ -149,7 +149,7 @@ def _select(available: Iterable[str], patterns: tuple[str, ...], kind: str, agen
     for pattern in patterns:
         matches = [name for name in names if fnmatchcase(name, pattern)]
         if not matches and not any(char in pattern for char in "*?["):
-            raise FactoryError(f"agent '{agent}' lists {kind} '{pattern}', which does not exist")
+            raise HarnessError(f"agent '{agent}' lists {kind} '{pattern}', which does not exist")
         chosen += matches
     return list(dict.fromkeys(chosen))
 

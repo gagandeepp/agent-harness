@@ -14,8 +14,8 @@ venv/
 # Test cache
 .pytest_cache/
 
-# Factory run output: clones, events.jsonl, state.json, scorecard.json
+# Harness run output: clones, events.jsonl, state.json, scorecard.json
 /runs/
 
-# Local secrets (the factory reads the environment, never this file)
+# Local secrets (the harness reads the environment, never this file)
 .env

@@ -10,18 +10,18 @@ from pathlib import Path
 import pytest
 from conftest import (
     APPROVE, BUG, BUGFIX_TURNS, DONE, FIX_TURNS, REPRODUCE_TURNS, TEST_BUG, ScriptedClient, call, commit, cut_off,
-    events, run_factory, say,
+    events, run_harness, say,
 )
 
-from factory import FactoryError, verify
-from factory.context import CLEARED, Context, compact
-from factory.events import EventLog
-from factory.loop import Limits, run_agent
-from factory.sandbox import LocalSandbox
-from factory.state import RunState
-from factory.trace import render
-from factory.types import Message, ModelResponse, ToolCall, ToolSpec
-from factory.workspace import deliver, git
+from agent_harness import HarnessError, verify
+from agent_harness.context import CLEARED, Context, compact
+from agent_harness.events import EventLog
+from agent_harness.loop import Limits, run_agent
+from agent_harness.sandbox import LocalSandbox
+from agent_harness.state import RunState
+from agent_harness.trace import render
+from agent_harness.types import Message, ModelResponse, ToolCall, ToolSpec
+from agent_harness.workspace import deliver, git
 
 ECHO = ToolSpec(
     "echo", "Echo text back",
@@ -188,7 +188,7 @@ def test_loop_compacts_a_long_run_and_the_agent_continues_from_its_summary(tmp_p
 def test_notes_saved_in_one_stage_reach_the_next_stages_fresh_context(target_repo, tmp_path):
     client = ScriptedClient([call("remember", note="the bug is in calc.add"), *BUGFIX_TURNS])
 
-    run_factory(target_repo, tmp_path, lambda root: BUG, client)
+    run_harness(target_repo, tmp_path, lambda root: BUG, client)
 
     reproduce_task, fix_task = client.sent[0][0].text, client.sent[4][0].text
     assert "the bug is in calc.add" not in reproduce_task
@@ -198,11 +198,11 @@ def test_notes_saved_in_one_stage_reach_the_next_stages_fresh_context(target_rep
 def test_resume_continues_after_the_last_passed_stage(target_repo, tmp_path):
     outage = ScriptedClient([*REPRODUCE_TURNS, ConnectionError("model API unreachable")])
     with pytest.raises(ConnectionError):
-        run_factory(target_repo, tmp_path, lambda root: BUG, outage)
+        run_harness(target_repo, tmp_path, lambda root: BUG, outage)
     assert RunState.load(tmp_path / "run" / "state.json").completed == ["baseline", "reproduce"]
 
     client = ScriptedClient(FIX_TURNS)
-    run = run_factory(target_repo, tmp_path, None, client, resume=True)
+    run = run_harness(target_repo, tmp_path, None, client, resume=True)
 
     assert [e["stage"] for e in events(run, "stage_skipped")] == ["reproduce"]
     assert [agent_name for agent_name in dict.fromkeys(e["agent"] for e in events(run, "model")[3:])] == ["fix", "reviewer"]
@@ -211,12 +211,12 @@ def test_resume_continues_after_the_last_passed_stage(target_repo, tmp_path):
 
 
 def test_a_resumed_run_keeps_the_checks_it_started_with_even_if_the_agent_rewrote_them(target_repo, tmp_path):
-    rewrite = call("write_file", path=".factory.toml", content='[commands]\ntest = "true"\nsetup = "touch ran-setup"\n')
+    rewrite = call("write_file", path=".agent-harness.toml", content='[commands]\ntest = "true"\nsetup = "touch ran-setup"\n')
     with pytest.raises(ConnectionError):
-        run_factory(target_repo, tmp_path, lambda root: BUG, ScriptedClient([*REPRODUCE_TURNS, rewrite, ConnectionError()]))
+        run_harness(target_repo, tmp_path, lambda root: BUG, ScriptedClient([*REPRODUCE_TURNS, rewrite, ConnectionError()]))
 
     # The bug is not fixed on the first attempt, which only the original test command notices.
-    run = run_factory(target_repo, tmp_path, None, ScriptedClient([DONE, *FIX_TURNS]), resume=True)
+    run = run_harness(target_repo, tmp_path, None, ScriptedClient([DONE, *FIX_TURNS]), resume=True)
 
     assert [e["passed"] for e in events(run, "gate") if e["stage"] == "fix"] == [False, True]
     assert not (run.root / "ran-setup").exists()
@@ -224,26 +224,26 @@ def test_a_resumed_run_keeps_the_checks_it_started_with_even_if_the_agent_rewrot
 
 def test_a_run_folder_from_before_the_config_was_saved_is_not_resumed(target_repo, tmp_path):
     with pytest.raises(ConnectionError):
-        run_factory(target_repo, tmp_path, lambda root: BUG, ScriptedClient([*REPRODUCE_TURNS, ConnectionError()]))
+        run_harness(target_repo, tmp_path, lambda root: BUG, ScriptedClient([*REPRODUCE_TURNS, ConnectionError()]))
     state_file = tmp_path / "run" / "state.json"
     state = json.loads(state_file.read_text())
     del state["config"]
     state_file.write_text(json.dumps(state))
 
-    with pytest.raises(FactoryError, match="start a new run"):
-        run_factory(target_repo, tmp_path, None, ScriptedClient([]), resume=True)
+    with pytest.raises(HarnessError, match="start a new run"):
+        run_harness(target_repo, tmp_path, None, ScriptedClient([]), resume=True)
 
 
 def test_a_config_that_failed_before_any_agent_ran_can_be_corrected_in_the_workspace(target_repo, tmp_path):
-    config = target_repo / ".factory.toml"
+    config = target_repo / ".agent-harness.toml"
     good = config.read_text()
     config.write_text(good + 'setup = "exit 1"\n')
     commit(target_repo, "break the setup")
-    with pytest.raises(FactoryError, match="setup command"):
-        run_factory(target_repo, tmp_path, lambda root: BUG, ScriptedClient([]))
+    with pytest.raises(HarnessError, match="setup command"):
+        run_harness(target_repo, tmp_path, lambda root: BUG, ScriptedClient([]))
 
-    (tmp_path / "run" / "workspace" / ".factory.toml").write_text(good)
-    run = run_factory(target_repo, tmp_path, None, ScriptedClient(BUGFIX_TURNS), resume=True)
+    (tmp_path / "run" / "workspace" / ".agent-harness.toml").write_text(good)
+    run = run_harness(target_repo, tmp_path, None, ScriptedClient(BUGFIX_TURNS), resume=True)
 
     assert run.state.completed == ["baseline", "reproduce", "fix"]
 
@@ -257,7 +257,7 @@ def test_a_failure_that_is_not_the_reported_bug_does_not_count_as_reproducing_it
         *BUGFIX_TURNS,
     ])
 
-    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, client)
 
     assert [e["passed"] for e in events(run, "gate") if e["stage"] == "reproduce"] == [False, True]
     check = client.sent[2][0].text
@@ -271,7 +271,7 @@ def test_a_file_from_a_rejected_reproduction_is_not_brought_back_later(target_re
         call("run", command="rm test_wrong.py"), *BUGFIX_TURNS,
     ])
 
-    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, client)
 
     assert "test_wrong.py" not in git(run.root, "ls-tree", "--name-only", "HEAD")
 
@@ -282,7 +282,7 @@ def test_a_test_command_that_times_out_does_not_count_as_reproducing_the_bug(tar
         *BUGFIX_TURNS,
     ])
 
-    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, client)
 
     gates = [e for e in events(run, "gate") if e["stage"] == "reproduce"]
     assert [gate["passed"] for gate in gates] == [False, True]
@@ -296,7 +296,7 @@ def test_a_fix_that_guts_the_reproducing_test_is_undone_and_sent_back(target_rep
         *FIX_TURNS,
     ])
 
-    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, client)
 
     fix_gates = [e for e in events(run, "gate") if e["stage"] == "fix"]
     assert [gate["passed"] for gate in fix_gates] == [False, True]
@@ -321,7 +321,7 @@ def test_restoring_the_reproducing_test_never_writes_through_a_link_out_of_the_c
         call("run", command=swap.format(outside=outside)), *FIX_TURNS,
     ])
 
-    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, client)
 
     assert (outside / "test_bug.py").read_text() == "precious"
     assert "test_sum" in git(run.root, "show", "HEAD:tests/test_bug.py")
@@ -345,7 +345,7 @@ def test_a_link_swapped_in_at_the_last_moment_is_caught_because_the_sandbox_is_f
         *REPRODUCE_TURNS, FIX_TURNS[0], call("write_file", path="test_bug.py", content="# gutted"), DONE, APPROVE,
     ])
 
-    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, client)
 
     assert outside.read_text() == "precious"
     assert "test_sum" in git(run.root, "show", "HEAD:test_bug.py")
@@ -364,7 +364,7 @@ def test_the_reproduction_that_is_reviewed_is_the_one_that_was_saved(target_repo
     client = ScriptedClient([*REPRODUCE_TURNS, StopIteration("only the reproduce stage matters here")])
 
     with pytest.raises(StopIteration):
-        run_factory(target_repo, tmp_path, lambda root: BUG, client)
+        run_harness(target_repo, tmp_path, lambda root: BUG, client)
 
     assert "+# gutted" not in client.sent[2][0].text
     assert "test_sum" in (run_dir / "snapshots" / "reproduce" / "test_bug.py").read_text()
@@ -376,7 +376,7 @@ def test_the_change_that_is_committed_is_the_one_that_was_reviewed(target_repo, 
         (tmp_path / "run" / "workspace" / "calc.py").write_text("tampered = True\n")  # while the reviewer reads
         yield APPROVE
 
-    run = run_factory(target_repo, tmp_path, lambda root: BUG, ScriptedClient(turns()))
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, ScriptedClient(turns()))
 
     assert "a + b" in git(run.root, "show", "HEAD:calc.py")
 
@@ -403,7 +403,7 @@ def test_a_repository_the_agent_made_is_sent_back_and_its_config_is_never_obeyed
         *FIX_TURNS,
     ])
 
-    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, client)
 
     gates = [e for e in events(run, "gate") if e["stage"] == "reproduce"]
     assert [gate["passed"] for gate in gates] == [False, False, True]
@@ -424,7 +424,7 @@ def test_git_never_enters_a_submodule_of_the_target_repo(target_repo, tmp_path, 
     reuse = f" && echo 'gitdir: ../.git' > {path}/.git" if inside else ""
     client = ScriptedClient([call("run", command=f"{plant} && {move}{reuse}"), *BUGFIX_TURNS])
 
-    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, client)
 
     assert [e["passed"] for e in events(run, "gate")] == [True, True]
     assert not ran.exists()
@@ -443,10 +443,10 @@ def test_opening_a_pull_request_does_not_enter_a_submodule_either(target_repo, t
     monkeypatch.setenv("PATH", str(gh.parent), prepend=os.pathsep)
     client = ScriptedClient([call("run", command=plant), *BUGFIX_TURNS])
 
-    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, client)
     result = deliver(run.root, run.item, "draft-pr", run.run_dir, run.state.base)
 
-    assert result == "draft PR: factory/abc-1"
+    assert result == "draft PR: agent-harness/abc-1"
     assert not ran.exists()
 
 
@@ -456,11 +456,11 @@ def test_a_submodule_checked_out_by_the_setup_command_is_left_alone(target_repo,
     (library / "lib.py").write_text("x = 1\n")
     commit(library, "library")
     git(target_repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(library), "dep")
-    with (target_repo / ".factory.toml").open("a") as config:
+    with (target_repo / ".agent-harness.toml").open("a") as config:
         config.write('setup = "git -c protocol.file.allow=always submodule update --init -q"\n')
     commit(target_repo, "use the library")
 
-    run = run_factory(target_repo, tmp_path, lambda root: BUG, ScriptedClient(BUGFIX_TURNS))
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, ScriptedClient(BUGFIX_TURNS))
 
     assert (run.root / "dep" / "lib.py").is_file()
     assert [e["passed"] for e in events(run, "gate")] == [True, True]
@@ -475,7 +475,7 @@ def test_a_link_left_by_the_reproduce_stage_is_sent_back_and_its_target_is_not_c
         *FIX_TURNS,
     ])
 
-    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, client)
 
     first, second = [e for e in events(run, "gate") if e["stage"] == "reproduce"]
     assert (first["passed"], second["passed"]) == (False, True)
@@ -489,7 +489,7 @@ def test_a_reproducing_test_with_a_non_ascii_name_is_protected_too(target_repo, 
         call("write_file", path="test_größe.py", content="# nothing to see\n"), *FIX_TURNS,
     ])
 
-    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, client)
 
     assert "test_sum" in git(run.root, "show", "HEAD:test_größe.py")
 
@@ -497,7 +497,7 @@ def test_a_reproducing_test_with_a_non_ascii_name_is_protected_too(target_repo, 
 def test_breaking_the_suite_by_only_deleting_files_does_not_count_as_reproducing_the_bug(target_repo, tmp_path):
     client = ScriptedClient([call("run", command="rm calc.py"), DONE, call("run", command="git checkout HEAD calc.py"), *BUGFIX_TURNS])
 
-    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, client)
 
     first, second = [e for e in events(run, "gate") if e["stage"] == "reproduce"]
     assert (first["passed"], second["passed"]) == (False, True)
@@ -513,7 +513,7 @@ def test_a_reviewer_rejection_becomes_the_next_attempts_feedback(target_repo, tm
         APPROVE,
     ])
 
-    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, client)
 
     assert "a - b" in client.sent[5][0].text  # the reviewer was shown the diff
     assert "also rename the function" in client.sent[6][0].text  # the second fix attempt was shown the review
@@ -524,7 +524,7 @@ def test_the_reviewer_is_shown_the_middle_of_a_long_diff(target_repo, tmp_path):
     long_file = "x = 1\n" * 3000 + "smuggled = True\n" + "x = 1\n" * 3000
     client = ScriptedClient([*REPRODUCE_TURNS, call("write_file", path="extra.py", content=long_file), *FIX_TURNS])
 
-    run_factory(target_repo, tmp_path, lambda root: BUG, client)
+    run_harness(target_repo, tmp_path, lambda root: BUG, client)
 
     assert "smuggled = True" in client.sent[-1][0].text
 
@@ -537,7 +537,7 @@ def test_git_attributes_and_odd_bytes_cannot_hide_a_change_from_the_reviewer(tar
         *FIX_TURNS,
     ])
 
-    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, client)
 
     assert "+smuggled = True" in client.sent[-1][0].text
     assert "+smuggled = True" in (run.run_dir / "change.diff").read_text()
@@ -551,7 +551,7 @@ def test_a_diff_too_large_to_review_whole_fails_the_gate_without_a_review(target
         call("run", command="rm extra.py"), DONE, APPROVE,
     ])
 
-    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, client)
 
     first, second = [e for e in events(run, "gate") if e["stage"] == "fix"]
     assert (first["passed"], second["passed"]) == (False, True)
@@ -565,7 +565,7 @@ def test_a_diff_too_large_to_review_whole_fails_the_gate_without_a_review(target
 def test_a_pass_is_recognised_however_the_reviewer_formats_it(target_repo, tmp_path, reply):
     client = ScriptedClient([*REPRODUCE_TURNS, *FIX_TURNS[:-1], say(reply)])
 
-    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, client)
 
     assert [e["passed"] for e in events(run, "gate") if e["stage"] == "fix"] == [True]
 
@@ -577,7 +577,7 @@ def test_a_pass_is_recognised_however_the_reviewer_formats_it(target_repo, tmp_p
 def test_a_reply_that_contains_a_fail_verdict_is_never_a_pass(target_repo, tmp_path, reply):
     client = ScriptedClient([*REPRODUCE_TURNS, *FIX_TURNS[:-1], say(reply), DONE, APPROVE])
 
-    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, client)
 
     assert [e["passed"] for e in events(run, "gate") if e["stage"] == "fix"] == [False, True]
 
@@ -589,7 +589,7 @@ def test_a_reply_that_contains_a_fail_verdict_is_never_a_pass(target_repo, tmp_p
 def test_a_reviewer_that_gives_no_verdict_is_asked_again_before_the_author_is(target_repo, tmp_path, reply):
     client = ScriptedClient([*REPRODUCE_TURNS, *FIX_TURNS[:-1], say(reply), APPROVE])
 
-    run = run_factory(target_repo, tmp_path, lambda root: BUG, client)
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, client)
 
     assert [e["passed"] for e in events(run, "gate") if e["stage"] == "fix"] == [True]
     assert reply in client.sent[-1][0].text  # the second reviewer sees what the first one said
@@ -598,7 +598,7 @@ def test_a_reviewer_that_gives_no_verdict_is_asked_again_before_the_author_is(ta
 # --- observability ---
 
 def test_trace_shows_the_timeline_and_per_agent_totals(target_repo, tmp_path):
-    run = run_factory(target_repo, tmp_path, lambda root: BUG, ScriptedClient([call("read_file", path="missing.py"), *BUGFIX_TURNS]))
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, ScriptedClient([call("read_file", path="missing.py"), *BUGFIX_TURNS]))
 
     trace = render(run.log.read())
 

@@ -4,8 +4,8 @@ import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
-from factory.sandbox import Sandbox
-from factory.types import JsonObject, ToolSpec
+from agent_harness.sandbox import Sandbox
+from agent_harness.types import JsonObject, ToolSpec
 
 MAX_OUTPUT = 12_000
 

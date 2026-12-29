@@ -6,8 +6,8 @@ import os
 
 from openai import OpenAI, OpenAIError
 
-from factory import FactoryError
-from factory.types import JsonObject, Message, ModelResponse, ToolCall, ToolSpec
+from agent_harness import HarnessError
+from agent_harness.types import JsonObject, Message, ModelResponse, ToolCall, ToolSpec
 
 TIMEOUT_SECONDS = 600
 NO_KEY = "no-key"
@@ -92,5 +92,5 @@ class OpenAICompatClient:
         try:
             response = self.client.chat.completions.create(**payload)
         except OpenAIError as error:
-            raise FactoryError(f"the call to openai:{self.model} failed: {error}") from error
+            raise HarnessError(f"the call to openai:{self.model} failed: {error}") from error
         return parse_response(response.model_dump())

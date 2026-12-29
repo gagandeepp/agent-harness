@@ -3,12 +3,12 @@ from pathlib import Path
 
 import pytest
 
-from factory.intake import WorkItem
-from factory.loop import Limits
-from factory.pipelines import PIPELINES
-from factory.runtime import create_run, open_run
-from factory.types import Message, ModelResponse, ToolCall
-from factory.workspace import deliver
+from agent_harness.intake import WorkItem
+from agent_harness.loop import Limits
+from agent_harness.pipelines import PIPELINES
+from agent_harness.runtime import create_run, open_run
+from agent_harness.types import Message, ModelResponse, ToolCall
+from agent_harness.workspace import deliver
 
 TEST_BUG = "import unittest\nfrom calc import add\n\nclass T(unittest.TestCase):\n    def test_sum(self):\n        self.assertEqual(add(2, 2), 4)\n"
 BUG = WorkItem("bugfix", "ABC-1", "ABC-1: add subtracts", "add(2, 2) returns 0")
@@ -17,8 +17,8 @@ BUG = WorkItem("bugfix", "ABC-1", "ABC-1: add subtracts", "add(2, 2) returns 0")
 @pytest.fixture(autouse=True)
 def git_identity(monkeypatch):
     for role in ("AUTHOR", "COMMITTER"):
-        monkeypatch.setenv(f"GIT_{role}_NAME", "factory-test")
-        monkeypatch.setenv(f"GIT_{role}_EMAIL", "factory-test@example.com")
+        monkeypatch.setenv(f"GIT_{role}_NAME", "harness-test")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "harness-test@example.com")
 
 
 @pytest.fixture
@@ -28,7 +28,7 @@ def target_repo(tmp_path) -> Path:
     (repo / "docs" / "multiply").mkdir(parents=True)
     (repo / "calc.py").write_text("def add(a, b):\n    return a - b\n")
     (repo / "test_calc.py").write_text(TEST_BUG.replace("test_sum", "test_zero").replace("add(2, 2), 4", "add(1, 0), 1"))
-    (repo / ".factory.toml").write_text('[commands]\ntest = "python3 -B -m unittest -q"\n')
+    (repo / ".agent-harness.toml").write_text('[commands]\ntest = "python3 -B -m unittest -q"\n')
     (repo / ".gitignore").write_text("__pycache__/\n")
     (repo / "docs" / "multiply" / "intent.md").write_text("# Multiply\n\nAdd a multiply function.\n")
     commit(repo, "initial")
@@ -83,7 +83,7 @@ FIX_TURNS = [call("edit_file", path="calc.py", old="a - b", new="a + b"), DONE, 
 BUGFIX_TURNS = [*REPRODUCE_TURNS, *FIX_TURNS]
 
 
-def run_factory(
+def run_harness(
     repo, tmp_path, load_item, client, approve=lambda path: "", config_dir=None, client_for=None,
     limits=Limits(), resume=False, mode="shadow",
 ):

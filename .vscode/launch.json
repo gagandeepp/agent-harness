@@ -2,10 +2,10 @@
   "version": "0.2.0",
   "configurations": [
     {
-      "name": "factory run",
+      "name": "agent-harness run",
       "type": "debugpy",
       "request": "launch",
-      "module": "factory.cli",
+      "module": "agent_harness.cli",
       "args": [
         "run",
         "--repo", "${input:repo}",
@@ -16,10 +16,10 @@
       "console": "integratedTerminal"
     },
     {
-      "name": "factory resume",
+      "name": "agent-harness resume",
       "type": "debugpy",
       "request": "launch",
-      "module": "factory.cli",
+      "module": "agent_harness.cli",
       "args": ["resume", "${input:runDir}", "--model", "${input:model}"],
       "envFile": "${workspaceFolder}/.env",
       "console": "integratedTerminal"

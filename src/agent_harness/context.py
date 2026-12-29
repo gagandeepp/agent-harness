@@ -16,8 +16,8 @@ The task itself is never dropped, and a cut never falls between a tool call and 
 import json
 from dataclasses import replace
 
-from factory.model import ModelClient
-from factory.types import Message, ModelResponse
+from agent_harness.model import ModelClient
+from agent_harness.types import Message, ModelResponse
 
 CLEARED = "[output cleared to save context; call the tool again if you need it]"
 TARGET = 0.7  # compact down to this fraction of the budget, or the next step triggers it again

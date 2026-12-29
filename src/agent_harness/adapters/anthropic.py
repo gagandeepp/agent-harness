@@ -3,8 +3,8 @@
 from anthropic import Anthropic
 from anthropic.types import Message as Reply
 
-from factory import FactoryError, require_env
-from factory.types import JsonObject, Message, ModelResponse, ToolCall, ToolSpec
+from agent_harness import HarnessError, require_env
+from agent_harness.types import JsonObject, Message, ModelResponse, ToolCall, ToolSpec
 
 MAX_OUTPUT_TOKENS = 64_000  # the model's thinking counts towards this as well as its reply
 TIMEOUT_SECONDS = 600
@@ -87,11 +87,11 @@ class AnthropicClient:
             reply = self._stream(to_payload(self.model, system, messages, tools))
         # Broad because errors while a reply streams in come from the SDK's HTTP library, unwrapped.
         except Exception as error:
-            raise FactoryError(f"the call to anthropic:{self.model} failed: {error}") from error
+            raise HarnessError(f"the call to anthropic:{self.model} failed: {error}") from error
         if reply.stop_reason == "refusal":
             why = reply.stop_details
             detail = f" ({why.category}): {why.explanation}" if why else ""
-            raise FactoryError(f"anthropic:{self.model} declined the request{detail}")
+            raise HarnessError(f"anthropic:{self.model} declined the request{detail}")
         return parse_response(reply)
 
     def _stream(self, payload: JsonObject) -> Reply:

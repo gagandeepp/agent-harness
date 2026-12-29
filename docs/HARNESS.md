@@ -134,7 +134,7 @@ is added to the task of every agent that runs afterwards. It is the only thing t
 one context to the next.
 
 **Run state (`state.py`).** `state.json` records which checkpoints the pipeline has passed. The
-checkout on disk already holds the code, so `factory resume <run>` reattaches and continues after
+checkout on disk already holds the code, so `agent-harness resume <run>` reattaches and continues after
 the last passed stage. A crash, a model outage, or closing your laptop costs one stage at most.
 
 **Try it.** `test_loop_compacts_a_long_run_and_the_agent_continues_from_its_summary` shows the
@@ -181,7 +181,7 @@ append-only file, `events.jsonl`: each model call with its reasoning, tokens and
 tool call with arguments, result, success and duration; each compaction, stop, stage and gate;
 and the error that ended a run early. Nothing is logged anywhere else, so that file is the complete record.
 
-`factory trace <run>` (`trace.py`) reads it back as a timeline and a cost table:
+`agent-harness trace <run>` (`trace.py`) reads it back as a timeline and a cost table:
 
 ```
 00:00.1  STAGE fix (attempt 1)
@@ -209,7 +209,7 @@ between steps), and attempts per stage (weak prompts or weak gates).
 description, the model. Evals are how you learn whether turning one made things better.
 
 **How it works here.** A case (`evals.py`) is a real past bug whose fix is already merged. The
-factory starts from the commit before the fix. When it finishes, the tests from the real fix,
+harness starts from the commit before the fix. When it finishes, the tests from the real fix,
 which it never saw, are checked out over its work and run. Those tests are the oracle.
 
 Three things make the numbers worth reading:
@@ -219,14 +219,14 @@ Three things make the numbers worth reading:
 - **Outcome labels.** Each trial ends as `resolved`, as the stage that gave up, or as
   `gates passed but oracle tests fail`. The last one is the most valuable: the harness's own
   verification approved a wrong answer, which means part 4 has a hole.
-- **Comparison.** `factory compare before.json after.json` puts two scorecards side by side and
+- **Comparison.** `agent-harness compare before.json after.json` puts two scorecards side by side and
   marks regressions. Change one thing between them.
 
 The scorecard also carries tokens, model calls and seconds per case, so a change that keeps the
 pass rate but doubles the cost shows up too.
 
 **Try it.** The last test in `test_pipelines.py` scripts one honest trial and one that
-special-cases the test's inputs. The factory's gates pass both; the oracle fails the second.
+special-cases the test's inputs. The harness's gates pass both; the oracle fails the second.
 
 ## What is deliberately simple
 

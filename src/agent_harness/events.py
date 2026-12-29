@@ -2,7 +2,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from factory.types import JsonObject
+from agent_harness.types import JsonObject
 
 
 class EventLog:

@@ -1,8 +1,8 @@
-"""Evals: replay past bug tickets and score the whole factory, not just the model.
+"""Evals: replay past bug tickets and score the whole harness, not just the model.
 
-A case is a ticket whose real fix is already in git history. The factory starts from the commit
+A case is a ticket whose real fix is already in git history. The harness starts from the commit
 before the fix and never sees it; afterwards the tests from the real fix (the oracle) are
-checked out over the factory's work and run. Passing those is the score.
+checked out over the harness's work and run. Passing those is the score.
 
 Agents are not deterministic, so one run of a case proves little: run several trials and read
 the pass rate. Save the scorecard, change one thing (the model, a prompt, a limit), run again,
@@ -17,13 +17,13 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from factory import FactoryError
-from factory.intake import WorkItem
-from factory.model import ModelClient
-from factory.pipelines import bugfix
-from factory.runtime import create_run, open_run
-from factory.types import JsonObject
-from factory.workspace import git
+from agent_harness import HarnessError
+from agent_harness.intake import WorkItem
+from agent_harness.model import ModelClient
+from agent_harness.pipelines import bugfix
+from agent_harness.runtime import create_run, open_run
+from agent_harness.types import JsonObject
+from agent_harness.workspace import git
 
 
 @dataclass(frozen=True)
@@ -66,7 +66,7 @@ def evaluate(
             ) as run:
                 try:
                     bugfix(run)
-                except FactoryError as error:
+                except HarnessError as error:
                     outcome = str(error).splitlines()[0].rstrip(":")
                 else:
                     git(run.root, "checkout", case["fix_sha"], "--", *case["oracle_paths"])

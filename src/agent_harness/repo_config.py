@@ -1,10 +1,10 @@
-"""How to set up and test the target repo: read from its .factory.toml, else guessed from the stack."""
+"""How to set up and test the target repo: read from its .agent-harness.toml, else guessed from the stack."""
 
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from factory import FactoryError
+from agent_harness import HarnessError
 
 
 @dataclass(frozen=True)
@@ -28,12 +28,12 @@ GUESSES = [
 
 
 def load_repo_config(root: Path) -> RepoConfig:
-    path = root / ".factory.toml"
+    path = root / ".agent-harness.toml"
     if path.is_file():
         data = tomllib.loads(path.read_text())
         commands = data.get("commands", {})
         if "test" not in commands:
-            raise FactoryError(".factory.toml needs a [commands] test entry")
+            raise HarnessError(".agent-harness.toml needs a [commands] test entry")
         return RepoConfig(
             test=commands["test"],
             setup=commands.get("setup"),
@@ -43,6 +43,6 @@ def load_repo_config(root: Path) -> RepoConfig:
     for marker, setup, test, image in GUESSES:
         if any(root.glob(marker)):
             return RepoConfig(test=test, setup=setup, image=image)
-    raise FactoryError(
-        "could not tell how to test this repository; add a .factory.toml with a [commands] test entry"
+    raise HarnessError(
+        "could not tell how to test this repository; add a .agent-harness.toml with a [commands] test entry"
     )

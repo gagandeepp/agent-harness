@@ -5,8 +5,8 @@ import uuid
 from google import genai
 from google.genai import types
 
-from factory import FactoryError, require_env
-from factory.types import Message, ModelResponse, ToolCall, ToolSpec
+from agent_harness import HarnessError, require_env
+from agent_harness.types import Message, ModelResponse, ToolCall, ToolSpec
 
 TIMEOUT_MS = 600_000
 RETRY_ATTEMPTS = 3
@@ -76,7 +76,7 @@ def parse_response(response: types.GenerateContentResponse) -> ModelResponse:
     truncated = candidate is not None and candidate.finish_reason == types.FinishReason.MAX_TOKENS
     if candidate is None or (candidate.content is None and not truncated):
         reason = candidate.finish_reason if candidate else response.prompt_feedback
-        raise FactoryError(f"Gemini returned no content: {reason}")
+        raise HarnessError(f"Gemini returned no content: {reason}")
     text = ""
     calls = []
     for part in (candidate.content.parts if candidate.content else None) or []:
@@ -120,5 +120,5 @@ class GeminiClient:
             )
         # Broad because the SDK does not wrap its HTTP library's errors, and that library has changed.
         except Exception as error:
-            raise FactoryError(f"the call to gemini:{self.model} failed: {error}") from error
+            raise HarnessError(f"the call to gemini:{self.model} failed: {error}") from error
         return parse_response(response)
