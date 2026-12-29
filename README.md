@@ -207,8 +207,18 @@ instead, with no isolation.
 A program that embeds the harness where it cannot start containers can use `UserSandbox`, which
 runs each command through `sudo` as a second, unprivileged Unix user and kills everything that
 user is running afterwards. It needs that user, used for nothing else, and a sudo rule that lets
-the program run commands as them without a password. The network stays on. The CLI does not
-offer it.
+the program run commands as them without a password. The CLI does not offer it.
+
+It does less than the Docker sandbox:
+
+- The environment you give it is passed on the command line, so other users of the machine and
+  sudo's log can see it. Put nothing secret in it.
+- The network stays on.
+- Nothing is frozen while the harness touches the checkout: it relies on no process of the user
+  outliving a command. That holds only if the user has no way to start work later (cron, `at`,
+  systemd user timers), so the machine must not offer those to the user.
+- The user must not be able to write `.git`, or you must name a git dir the user cannot write
+  (`build_tools(..., git_env=...)`).
 
 ## Evals
 

@@ -237,12 +237,19 @@ def other_user(tmp_path, monkeypatch):
     The fake sudo runs a command only when it is `env ...`. It must never run the `kill -KILL -- -1` it is
     handed: as the person running the tests, that would kill every process they own.
     A number in the `busy` file is how many more times pgrep finds a process of the user.
+    While a `denied` file exists sudo refuses everything; while a `writable` file exists its stand-in for find
+    reports something the user can write.
     """
     bin_dir, calls, busy = tmp_path / "bin", tmp_path / "calls", tmp_path / "busy"
     bin_dir.mkdir()
     (bin_dir / "sudo").write_text(
-        f'#!/bin/sh\necho "$*" >> {calls}\nwhile [ "$1" != "--" ]; do shift; done\nshift\n'
-        'case "$1" in env) exec "$@" ;; esac\n'
+        f'#!/bin/sh\necho "$*" >> {calls}\n'
+        f'if [ -e {tmp_path}/denied ]; then echo "sudo: a password is required" >&2; exit 1; fi\n'
+        'while [ "$1" != "--" ]; do shift; done\nshift\n'
+        'case "$1" in\n'
+        '  env) exec "$@" ;;\n'
+        f'  find) if [ -e {tmp_path}/writable ]; then echo "$2/hooks"; fi ;;\n'
+        'esac\n'
     )
     (bin_dir / "pgrep").write_text(
         f'#!/bin/sh\nleft=$(cat {busy} 2>/dev/null || echo 0)\n[ "$left" -gt 0 ] || exit 1\n'
@@ -265,8 +272,9 @@ def test_user_sandbox_runs_a_command_as_the_other_user_with_only_the_environment
     assert box.run('echo "$GREETING ${SECRET:-unset}"') == (0, "hi unset\n")
     assert Path(box.run("pwd")[1].strip()).samefile(tmp_path)
     calls = other_user.read_text().splitlines()
-    assert calls[0] == KILL  # whatever an earlier session left behind goes first
-    assert calls[1].startswith("-n -u agent -- env -i ") and calls[2] == KILL
+    assert calls[0] == "-n -u agent -- true"  # may it act as the user at all?
+    assert calls[1] == KILL  # whatever an earlier session left behind goes next
+    assert calls[2].startswith("-n -u agent -- env -i ") and calls[3] == KILL
     assert calls.count(KILL) == 3
 
 
@@ -302,3 +310,42 @@ def test_the_run_tool_describes_the_sandbox_it_runs_in(tmp_path, other_user):
     assert "There is no network access." in describe(LocalSandbox(tmp_path))
     isolated = describe(UserSandbox(tmp_path, "agent", {}))
     assert "no network access" not in isolated and "killed" in isolated
+
+
+def test_user_sandbox_says_at_once_when_it_may_not_act_as_the_user(tmp_path, other_user):
+    (tmp_path / "denied").touch()
+
+    with pytest.raises(HarnessError, match="cannot run commands as agent: sudo: a password is required"):
+        UserSandbox(tmp_path, "agent", {"PATH": os.environ["PATH"]})
+    assert KILL not in other_user.read_text().splitlines()
+
+
+def test_user_sandbox_names_a_program_it_cannot_find(tmp_path, monkeypatch):
+    (tmp_path / "empty").mkdir()
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))  # no sudo of any kind can be reached
+
+    with pytest.raises(HarnessError, match="sudo is not installed"):
+        UserSandbox(tmp_path, "agent", {})
+
+
+def test_user_sandbox_does_not_wait_for_a_process_the_command_left_running(tmp_path, monkeypatch, other_user):
+    monkeypatch.setattr(sandbox, "COMMAND_TIMEOUT", 3)
+    box = UserSandbox(tmp_path, "agent", {"PATH": os.environ["PATH"]})
+
+    assert box.run("sleep 5 & echo started") == (0, "started\n")
+
+
+def test_user_sandbox_refuses_a_checkout_whose_git_dir_the_user_can_write(tmp_path, other_user):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "writable").touch()  # the stand-in for find reports something the user can write
+
+    with pytest.raises(HarnessError, match=r"agent can write .*\.git/hooks"):
+        UserSandbox(tmp_path, "agent", {"PATH": os.environ["PATH"]})
+    assert KILL not in other_user.read_text().splitlines()
+
+
+def test_user_sandbox_gives_the_command_no_input_to_read(tmp_path, monkeypatch, other_user):
+    monkeypatch.setattr(sandbox, "COMMAND_TIMEOUT", 3)
+    box = UserSandbox(tmp_path, "agent", {"PATH": os.environ["PATH"]})
+
+    assert box.run("cat; echo end") == (0, "end\n")

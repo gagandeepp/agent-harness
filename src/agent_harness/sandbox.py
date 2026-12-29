@@ -1,10 +1,12 @@
 """Where the agent's shell commands and the gates run."""
 
 import subprocess
+import tempfile
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
+from typing import Any
 
 from agent_harness import HarnessError
 
@@ -12,6 +14,7 @@ COMMAND_TIMEOUT = 900  # seconds
 TIMED_OUT = 124  # the exit code of a command that ran out of time, as `timeout` reports it
 KILL_ATTEMPTS = 5
 KILL_PAUSE = 0.1  # seconds, times the attempt number
+DEADLINE_SLACK = 10  # seconds UserSandbox waits past a deadline for the user's side to enforce it
 
 
 class LocalSandbox:
@@ -105,9 +108,17 @@ class DockerSandbox:
 class UserSandbox:
     """Runs commands as a second, unprivileged user, for where a container cannot be started.
 
-    Needs a sudo rule that lets this process run commands as `user` without a password. The
-    network stays on. Everything `user` is running is killed after each command, so nothing is
-    left to touch the checkout while the harness does; the user must be the sandbox's alone.
+    Needs a sudo rule that lets this process run commands as `user` without a password, and a
+    user that is the sandbox's alone. What this does not do:
+
+    - `env` is passed on the command line, so other users of the machine and sudo's log can see
+      it. Put nothing secret in it.
+    - The network stays on.
+    - `paused()` freezes nothing: it relies on no process of the user outliving a command. That
+      holds only if the user has no way to start work later (cron, `at`, systemd user timers).
+      The machine must not offer those to the user.
+    - The user must not be able to write `.git`, or the embedder must name a git dir the user
+      cannot write (`build_tools(..., git_env=...)`).
     """
 
     run_note = "Anything still running when the command ends is killed."
@@ -116,6 +127,10 @@ class UserSandbox:
         self.root = root
         self.user = user
         self.env = dict(env)
+        probe = _need(subprocess.run, [*self._as_user(), "true"], capture_output=True, text=True)
+        if probe.returncode:
+            raise HarnessError(f"cannot run commands as {user}: {probe.stderr.strip()}")
+        self._refuse_writable_git_dir()
         self._kill_all()  # an earlier run may have been stopped before it could clean up
 
     def setup(self, command: str | None) -> None:
@@ -124,21 +139,34 @@ class UserSandbox:
 
     def run(self, command: str) -> tuple[int, str]:
         pairs = [f"{key}={value}" for key, value in self.env.items()]
-        try:
-            done = subprocess.run(
-                [*self._as_user(), "env", "-i", *pairs, "sh", "-c", command],
+        # A file, not a pipe: a process the command left running would hold a pipe open.
+        with tempfile.TemporaryFile("w+", errors="replace") as output:
+            # The user's own `timeout` enforces the deadline: this process may not be allowed to signal sudo's.
+            process = _need(
+                subprocess.Popen,
+                [*self._as_user(), "env", "-i", *pairs, "timeout", str(COMMAND_TIMEOUT), "sh", "-c", command],
                 cwd=self.root,
-                stdout=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
                 stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-                timeout=COMMAND_TIMEOUT,
+                start_new_session=True,
             )
-        except subprocess.TimeoutExpired:
-            return TIMED_OUT, f"timed out after {COMMAND_TIMEOUT}s"
-        finally:
-            self._kill_all()
-        return done.returncode, done.stdout
+            try:
+                process.wait(timeout=COMMAND_TIMEOUT + DEADLINE_SLACK)
+                expired = False
+            except subprocess.TimeoutExpired:
+                expired = True
+            finally:
+                self._kill_all()
+            if expired:
+                try:
+                    process.wait(timeout=DEADLINE_SLACK)
+                except subprocess.TimeoutExpired:
+                    raise HarnessError(f"a command run as {self.user} did not end when it was killed") from None
+            if expired or process.returncode == TIMED_OUT:
+                return TIMED_OUT, f"timed out after {COMMAND_TIMEOUT}s"
+            output.seek(0)
+            return process.returncode, output.read()
 
     def paused(self) -> AbstractContextManager[None]:
         return nullcontext()  # nothing to freeze: no process of the user outlives its command
@@ -149,12 +177,28 @@ class UserSandbox:
     def _as_user(self) -> list[str]:
         return ["sudo", "-n", "-u", self.user, "--"]
 
+    def _refuse_writable_git_dir(self) -> None:
+        git_dir = self.root / ".git"
+        if not git_dir.exists():
+            return
+        found = _need(
+            subprocess.run,
+            [*self._as_user(), "find", str(git_dir), "-writable", "-print", "-quit"],
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        if found:
+            raise HarnessError(
+                f"{self.user} can write {found}; the sandbox user must not be able to change .git, "
+                "where the harness itself runs git"
+            )
+
     def _kill_all(self) -> None:
         for attempt in range(1, KILL_ATTEMPTS + 1):
             # -1 is every process of whoever runs kill, so it must only ever run through sudo.
-            subprocess.run([*self._as_user(), "/bin/kill", "-KILL", "--", "-1"], capture_output=True)
+            _need(subprocess.run, [*self._as_user(), "/bin/kill", "-KILL", "--", "-1"], capture_output=True)
             # pgrep exits 1 when it finds nothing; a process can fork while it is being killed.
-            if subprocess.run(["pgrep", "-u", self.user], capture_output=True).returncode == 1:
+            if _need(subprocess.run, ["pgrep", "-u", self.user], capture_output=True).returncode == 1:
                 return
             if attempt < KILL_ATTEMPTS:
                 time.sleep(KILL_PAUSE * attempt)
@@ -172,6 +216,14 @@ def _docker(*args: str) -> str:
     if done.returncode:
         raise HarnessError(f"docker {args[0]} failed:\n{done.stderr.strip()}")
     return done.stdout
+
+
+def _need(start: Callable[..., Any], argv: list[str], **options: Any) -> Any:
+    """`subprocess.run` or `Popen` for a program UserSandbox cannot do without."""
+    try:
+        return start(argv, **options)
+    except FileNotFoundError:
+        raise HarnessError(f"{argv[0]} is not installed; UserSandbox needs it") from None
 
 
 def _check_setup(command: str, code: int, output: str) -> None:
