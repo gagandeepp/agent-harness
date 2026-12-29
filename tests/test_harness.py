@@ -643,3 +643,10 @@ def test_trace_shows_what_came_from_a_cache_and_which_replies_were_cut_off(tmp_p
     assert "100 in (80 cached) / 5 out" in trace
     assert trace.count("cut off at the output limit") == 1
     assert trace.splitlines()[-1].split()[:6] == ["a", "m", "3", "120", "80", "15"]
+
+
+def test_the_log_records_what_each_call_wrote_to_the_cache(tmp_path):
+    agent(ScriptedClient([ModelResponse(say("finished"), input_tokens=100, output_tokens=5, cache_write_tokens=30)]), tmp_path)
+
+    (model_call,) = [event for event in EventLog(tmp_path / "events.jsonl").read() if event["kind"] == "model"]
+    assert model_call["cache_write_tokens"] == 30

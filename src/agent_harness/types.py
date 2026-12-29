@@ -33,6 +33,7 @@ class ModelResponse:
     input_tokens: int  # the whole prompt, including what came from a cache
     output_tokens: int
     cached_tokens: int = 0  # the part of input_tokens that was read from a cache, at a lower price
+    cache_write_tokens: int = 0  # the part of input_tokens that was written to a cache, at a higher price
     truncated: bool = False  # the reply hit an output limit, so it is no answer and its calls may be incomplete
 
 

@@ -68,6 +68,7 @@ def run_agent(
         emit("model", {
             "model": model, "step": step, "purpose": "act", "thought": response.message.text,
             "input_tokens": response.input_tokens, "cached_tokens": response.cached_tokens,
+            "cache_write_tokens": response.cache_write_tokens,
             "output_tokens": response.output_tokens, "truncated": response.truncated,
             "duration_ms": _elapsed_ms(started),
         })
@@ -114,6 +115,7 @@ def run_agent(
             emit("model", {
                 "model": model, "step": step, "purpose": "compaction", "thought": "",
                 "input_tokens": summary_call.input_tokens, "cached_tokens": summary_call.cached_tokens,
+                "cache_write_tokens": summary_call.cache_write_tokens,
                 "output_tokens": summary_call.output_tokens, "truncated": summary_call.truncated,
                 "duration_ms": 0,
             })

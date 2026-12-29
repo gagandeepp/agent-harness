@@ -64,13 +64,15 @@ def parse_response(reply: Reply) -> ModelResponse:
     )
     usage = reply.usage
     cached = usage.cache_read_input_tokens or 0
+    written = usage.cache_creation_input_tokens or 0
     return ModelResponse(
         # The content goes back as it came: the API wants the thinking in it unchanged.
         Message("assistant", text, calls, extra=reply.content),
         # The API's own input_tokens leaves out what was read from or written to the cache.
-        input_tokens=usage.input_tokens + (usage.cache_creation_input_tokens or 0) + cached,
+        input_tokens=usage.input_tokens + written + cached,
         output_tokens=usage.output_tokens,
         cached_tokens=cached,
+        cache_write_tokens=written,
         truncated=reply.stop_reason in CUT_OFF,
     )
 

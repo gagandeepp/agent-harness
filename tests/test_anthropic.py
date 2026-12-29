@@ -141,7 +141,7 @@ def test_the_conversation_is_cached_and_cached_tokens_still_count_as_input(api):
     response = ask()
 
     assert api.requests[0]["cache_control"] == {"type": "ephemeral"}
-    assert (response.input_tokens, response.cached_tokens) == (127, 100)
+    assert (response.input_tokens, response.cached_tokens, response.cache_write_tokens) == (127, 100, 20)
 
 
 def test_a_one_off_call_without_tools_does_not_pay_to_write_a_cache(api):
