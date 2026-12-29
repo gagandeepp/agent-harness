@@ -217,9 +217,15 @@ It does less than the Docker sandbox:
 - Nothing is frozen while the harness touches the checkout: it relies on no process of the user
   outliving a command. That holds only if the user has no way to start work later (cron, `at`,
   systemd user timers), so the machine must not offer those to the user.
-- You name its git dir (the `git_dir` argument). It must be a full git dir, and the user must not
-  be able to write it or the folder that holds it; the constructor refuses otherwise. The built-in
-  tools that run git use it.
+- You name its git dir (the `git_dir` argument), and the built-in tools that run git use it. It
+  must be a full git dir, and not inside the checkout unless it is the checkout's `.git`, where the
+  file tools do not go. The constructor also refuses it unless the user can neither change nor
+  replace it:
+  - nothing in it is writable by the user;
+  - the user owns nothing in it;
+  - it holds no symbolic link;
+  - each folder above it is one the user cannot write, or is sticky with the user owning neither it
+    nor the next entry down.
 - `workspace.py` and `verify.py` follow the checkout's own `.git` instead, so do not use them on a
   checkout this user can write. The CLI never does: it offers only `LocalSandbox` and
   `DockerSandbox`.

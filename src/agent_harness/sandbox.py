@@ -119,9 +119,12 @@ class UserSandbox:
     - `paused()` freezes nothing: it relies on no process of the user outliving a command. That
       holds only if the user has no way to start work later (cron, `at`, systemd user timers).
       The machine must not offer those to the user.
-    - You name `git_dir`, the git dir for this checkout. It must be a full git dir, and the user
-      must not be able to write it or the folder that holds it (the constructor refuses
-      otherwise). The built-in tools that run git use it.
+    - You name `git_dir`, the git dir for this checkout; the built-in tools that run git use it.
+      It must be a full git dir, and not inside the checkout unless it is its `.git`, where the
+      file tools do not go. The constructor also refuses it unless all of this holds:
+      nothing in it is writable by the user; the user owns nothing in it; it holds no symbolic
+      link; and each folder above it is one the user cannot write, or is sticky with the user
+      owning neither it nor the next entry down.
     - `workspace.py` and `verify.py` follow the checkout's own `.git` instead, so do not use them
       on a checkout this user can write. The CLI never does: it offers only `LocalSandbox` and
       `DockerSandbox`.
@@ -189,19 +192,18 @@ class UserSandbox:
         # A linked worktree's git dir (it has `commondir`) keeps its config and hooks elsewhere.
         if not git_dir.is_dir() or (git_dir / "commondir").exists():
             raise HarnessError(f"{git_dir} must be a full git dir: a directory, and not a linked worktree's")
-        # The folder first: whoever can write it can swap the whole git dir for another.
-        for query in (
-            [str(git_dir.parent), "-maxdepth", "0", "-writable", "-print"],
-            [str(git_dir), "-writable", "-print", "-quit"],
-        ):
-            done = _need(subprocess.run, [*self._as_user(), "find", *query], capture_output=True, text=True)
-            if done.returncode:
-                raise HarnessError(f"cannot check what {self.user} can write: {done.stderr.strip()}")
-            if done.stdout:
-                raise HarnessError(
-                    f"{self.user} can write {done.stdout.splitlines()[0]}; "
-                    "the sandbox user must not be able to change or replace the git dir"
-                )
+        root = self.root.resolve()
+        if git_dir.is_relative_to(root) and git_dir != root / ".git":
+            # `confine` keeps the file tools, which run as the harness, out of `.git` only.
+            raise HarnessError(f"{git_dir} is inside the checkout, where the file tools could write it")
+        if reason := replaceable(git_dir, self.user, self._find):
+            raise HarnessError(f"{reason}; the sandbox user must not be able to change or replace the git dir")
+
+    def _find(self, *args: str) -> str:
+        done = _need(subprocess.run, [*self._as_user(), "find", *args], capture_output=True, text=True)
+        if done.returncode:
+            raise HarnessError(f"cannot check what {self.user} can write: {done.stderr.strip()}")
+        return done.stdout
 
     def _kill_all(self) -> None:
         for attempt in range(1, KILL_ATTEMPTS + 1):
@@ -226,6 +228,31 @@ def _docker(*args: str) -> str:
     if done.returncode:
         raise HarnessError(f"docker {args[0]} failed:\n{done.stderr.strip()}")
     return done.stdout
+
+
+def replaceable(git_dir: Path, user: str, find: Callable[..., str]) -> str:
+    """Why `user` could change or replace `git_dir`, or "" if it cannot.
+
+    `find(*args)` runs `find` as that user and returns what it printed.
+    """
+    for test, reason in (
+        (("-writable",), "{user} can write {hit}"),
+        (("-user", user), "{user} owns {hit}"),  # an owner can give itself the write bit
+        (("-type", "l"), "{hit} is a link, which may lead somewhere {user} can write"),
+    ):
+        if hits := find(str(git_dir), *test, "-print", "-quit").splitlines():
+            return reason.format(user=user, hit=hits[0])
+    child = git_dir
+    for folder in git_dir.parents:
+        only = ("-maxdepth", "0")
+        if find(str(folder), *only, "-writable", "-print"):
+            # In a sticky folder only an entry's owner, or the folder's, may rename or delete it.
+            if not find(str(folder), *only, "-perm", "-1000", "-print"):
+                return f"{user} can write {folder}, so it can replace {child}"
+            if hits := find(str(folder), str(child), *only, "-user", user, "-print").splitlines():
+                return f"{user} owns {hits[0]}, so it can replace {child}"
+        child = folder
+    return ""
 
 
 def _need(start: Callable[..., Any], argv: list[str], **options: Any) -> Any:

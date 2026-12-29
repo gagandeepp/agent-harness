@@ -280,10 +280,10 @@ def test_user_sandbox_runs_a_command_as_the_other_user_with_only_the_environment
     assert box.run('echo "$GREETING ${SECRET:-unset}"') == (0, "hi unset\n")
     assert Path(box.run("pwd")[1].strip()).samefile(tmp_path)
     calls = other_user.read_text().splitlines()
+    first_kill = calls.index(KILL)
     assert calls[0] == "-n -u agent -- true"  # may it act as the user at all?
-    assert calls[1].startswith("-n -u agent -- find ") and calls[2].startswith("-n -u agent -- find ")
-    assert calls[3] == KILL  # whatever an earlier session left behind goes before the first command
-    assert calls[4].startswith("-n -u agent -- env -i ") and calls[5] == KILL
+    assert first_kill > 1 and all(call.startswith("-n -u agent -- find ") for call in calls[1:first_kill])
+    assert calls[first_kill + 1].startswith("-n -u agent -- env -i ") and calls[first_kill + 2] == KILL
     assert calls.count(KILL) == 3
 
 
@@ -387,3 +387,44 @@ def test_the_git_tools_of_a_user_sandbox_use_its_git_dir_without_being_told(tmp_
 
     assert tools["list_files"].run() == "a.py\n"
     assert tools["search"].run(pattern="needle") == "a.py:1:needle\n"
+
+
+def described_find(*, writable=(), sticky=(), owned=(), links=()):
+    """A stand-in for running find as the sandbox user, over paths described by what is true of them."""
+    groups = {"-writable": writable, "-perm": sticky, "-user": owned, "-type": links}
+
+    def find(*args):
+        (group,) = [paths for flag, paths in groups.items() if flag in args]
+        asked = [arg for arg in args if arg.startswith("/")]
+        deep = "-maxdepth" not in args
+        return "\n".join(hit for path in asked for hit in group if hit == path or deep and hit.startswith(path + "/"))
+
+    return find
+
+
+GIT_DIR = Path("/srv/runs/git/r1")
+
+
+@pytest.mark.parametrize("described, reason", [
+    ({}, ""),
+    ({"writable": ["/srv/runs/git/r1/hooks"]}, "agent can write /srv/runs/git/r1/hooks"),
+    ({"owned": ["/srv/runs/git/r1/config"]}, "agent owns /srv/runs/git/r1/config"),
+    ({"links": ["/srv/runs/git/r1/hooks"]}, "/srv/runs/git/r1/hooks is a link"),
+    ({"writable": ["/srv/runs/git"]}, "agent can write /srv/runs/git, so it can replace /srv/runs/git/r1"),
+    ({"writable": ["/srv"]}, "agent can write /srv, so it can replace /srv/runs"),
+    ({"writable": ["/srv"], "sticky": ["/srv"]}, ""),
+    ({"writable": ["/srv"], "sticky": ["/srv"], "owned": ["/srv/runs"]}, "agent owns /srv/runs, so it can replace /srv/runs"),
+    ({"writable": ["/srv"], "sticky": ["/srv"], "owned": ["/srv"]}, "agent owns /srv, so it can replace /srv/runs"),
+])
+def test_a_git_dir_is_safe_only_if_the_user_can_neither_change_nor_replace_it(described, reason):
+    why = sandbox.replaceable(GIT_DIR, "agent", described_find(**described))
+
+    assert why.startswith(reason) if reason else why == ""
+
+
+def test_user_sandbox_refuses_a_git_dir_the_file_tools_could_reach(tmp_path, other_user):
+    inside = tmp_path / "gitdata"
+    inside.mkdir()
+
+    with pytest.raises(HarnessError, match="inside the checkout"):
+        UserSandbox(tmp_path, "agent", {}, inside)
