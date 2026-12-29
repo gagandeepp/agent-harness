@@ -11,7 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Commands
 
 ```sh
-uv run --extra dev pytest                      # whole suite, about 83 tests
+uv run --extra dev pytest                      # whole suite, about 114 tests
 uv run --extra dev pytest tests/test_harness.py::test_resume_continues_after_the_last_passed_stage
 uv run --extra dev pytest -k "reviewer"        # by name
 pip install -e ".[dev]"                        # alternative to uv; then run `pytest` and `factory`

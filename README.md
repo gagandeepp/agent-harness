@@ -248,5 +248,4 @@ docs/HARNESS.md   how each part works, with the test that shows it
 - Parallel tool calls and parallel subagents: everything runs one at a time.
 - Mid-stage resume: an interrupted stage restarts from its beginning.
 - HTTP MCP transport, and MCP resources and prompts. Tools only.
-- Streaming, and vendor features such as prompt caching.
 - Feature evals. Only bug tickets have a history to replay.

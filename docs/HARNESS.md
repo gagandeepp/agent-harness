@@ -10,7 +10,7 @@ Everything here runs without a model, so you can study it offline:
 
 ```sh
 pip install -e ".[dev]"
-pytest                      # 83 tests; each one drives the harness with a scripted fake model
+pytest                      # 114 tests; each one drives the harness with a scripted fake model
 ```
 
 `tests/conftest.py` holds the fake: `ScriptedClient` replays a list of assistant turns and
@@ -42,6 +42,10 @@ is what does it and reports back, over and over, until the model says it has fin
 The model never sees a Python exception. A bad call (unknown tool, missing argument, missing
 file) becomes an observation that starts with `error:`, and the model reads it and adapts. That
 one decision, in `_call_tool`, is most of what makes an agent robust.
+
+A reply that hits the model's output limit is thrown away, and the agent is told so. Half a reply
+can look like a finished answer, and half a tool call can parse as a whole one: a file write that
+stops in the middle of the file.
 
 The rest of the function exists because the loop has no natural end. Four things stop it:
 
@@ -117,8 +121,10 @@ output that stops mattering quickly. When a call's input passes `Limits.context_
 2. **Summarise.** If that is not enough, one model call condenses the old turns into a summary,
    which is attached to the task. Only the recent turns are kept verbatim.
 
-Two rules hold throughout: the task is never dropped, and a cut never separates a tool call from
-its result (the APIs reject that). There is no tokenizer in this code; `compact` calibrates one
+Three rules hold throughout. The task is never dropped. A cut never separates a tool call from
+its result (the APIs reject that). And a model's thinking, which the Anthropic adapter sends back
+with each turn, is dropped when the conversation is compacted, because the API accepts it only
+after the exact messages that led to it. There is no tokenizer in this code; `compact` calibrates one
 from the token count the model just reported for the same conversation.
 
 **Notes (`remember` tool, `runtime.run_named_agent`).** Every stage, every retry and every
@@ -185,15 +191,17 @@ and the error that ended a run early. Nothing is logged anywhere else, so that f
 00:00.1  GATE fix FAIL: You changed files written by the reproduce stage (test_bug.py). The harness...
 00:00.1  STAGE fix (attempt 2)
 ...
-agent       model            calls   in tok  out tok  tools  errors  model s  tool s
-reproduce   fake:default         4       40       20      3       0      0.0     0.0
-repro-check fake:default         1       10        5      0       0      0.0     0.0
-fix         fake:default         4       40       20      2       0      0.0     0.0
-reviewer    fake:default         1       10        5      0       0      0.0     0.0
+agent       model            calls   in tok   cached  out tok  tools  errors  model s  tool s
+reproduce   fake:default         4       40        0       20      3       0      0.0     0.0
+repro-check fake:default         1       10        0        5      0       0      0.0     0.0
+fix         fake:default         4       40        0       20      2       0      0.0     0.0
+reviewer    fake:default         1       10        0        5      0       0      0.0     0.0
 ```
 
 The columns to watch on real runs are tool errors (a tool whose description misleads the model),
-input tokens per call (context growth), and attempts per stage (weak prompts or weak gates).
+input tokens per call (context growth), how much of the input was cached (cached tokens are part of
+`in tok` and cost much less; none at all on a long run means something changes the conversation
+between steps), and attempts per stage (weak prompts or weak gates).
 
 ## 6. Evals
 
@@ -228,6 +236,5 @@ good next steps once the six parts above are familiar.
 - **Parallel tool calls.** Calls in one step run one after another.
 - **Mid-stage resume.** Resume restarts the interrupted stage; it does not restore its conversation.
 - **Token counting.** Estimated from the model's own reports instead of a tokenizer.
-- **Streaming and prompt caching.** Neither is used. Caching would cut the cost of resending the conversation each step.
 - **Reviewer calibration.** The reviewer's verdicts are not themselves measured against human labels.
 - **Feature evals.** Only bug tickets have a history to replay.

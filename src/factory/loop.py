@@ -22,12 +22,16 @@ NUDGE = (
     "\n\nNote from the harness: you have now made this exact call several times in a row and "
     "got this exact result each time. Repeating it will not change anything. Try a different approach."
 )
+CUT_OFF = (
+    "Note from the harness: your last reply was cut off at the output limit, so it was discarded and none "
+    "of its tool calls were run. Do less in one reply, for example by writing a large file in several parts."
+)
 
 
 @dataclass(frozen=True)
 class Limits:
     max_steps: int = 40
-    max_tokens: int = 2_000_000  # input + output, summed over one agent's whole run
+    max_tokens: int = 2_000_000  # input (cached or not) + output, summed over one agent's whole run
     context_budget: int = 100_000  # input tokens in a single call before compaction
     keep_recent: int = 6  # turns that compaction leaves untouched
 
@@ -46,7 +50,7 @@ def run_agent(
     by_name = {tool.name: tool for tool in tools}
     context = Context(task)
     spent = 0
-    previous_step: list[tuple[str, JsonObject, str]] = []
+    previous_step: list[tuple[str, JsonObject, str]] | None = None
     streak = 0
 
     def emit(kind: str, data: JsonObject) -> None:
@@ -63,16 +67,23 @@ def run_agent(
         spent += response.input_tokens + response.output_tokens
         emit("model", {
             "model": model, "step": step, "purpose": "act", "thought": response.message.text,
-            "input_tokens": response.input_tokens, "output_tokens": response.output_tokens,
+            "input_tokens": response.input_tokens, "cached_tokens": response.cached_tokens,
+            "output_tokens": response.output_tokens, "truncated": response.truncated,
             "duration_ms": _elapsed_ms(started),
         })
-        context.add_turn(response.message)
-        if not response.message.tool_calls:
-            return finish("answered", response.message.text, step)
+        calls = response.message.tool_calls
+        if response.truncated:
+            # Half a reply can look like a finished answer or a whole call, so none of it is used.
+            context.add_note(CUT_OFF)
+            calls = ()
+        else:
+            context.add_turn(response.message)
+            if not calls:
+                return finish("answered", response.message.text, step)
 
         # Observe: run every action and collect what came back.
         this_step = []
-        for call in response.message.tool_calls:
+        for call in calls:
             started = time.monotonic()
             result, ok = _call_tool(by_name, call)
             emit("tool", {
@@ -85,7 +96,7 @@ def run_agent(
         previous_step = this_step
         if streak >= STUCK_STOP:
             return finish("stuck", "", step)
-        for index, call in enumerate(response.message.tool_calls):
+        for index, call in enumerate(calls):
             result = this_step[index][2]
             if streak >= STUCK_NUDGE and index == len(this_step) - 1:
                 result += NUDGE
@@ -101,8 +112,9 @@ def run_agent(
             spent += summary_call.input_tokens + summary_call.output_tokens
             emit("model", {
                 "model": model, "step": step, "purpose": "compaction", "thought": "",
-                "input_tokens": summary_call.input_tokens,
-                "output_tokens": summary_call.output_tokens, "duration_ms": 0,
+                "input_tokens": summary_call.input_tokens, "cached_tokens": summary_call.cached_tokens,
+                "output_tokens": summary_call.output_tokens, "truncated": summary_call.truncated,
+                "duration_ms": 0,
             })
         if tier != "none":
             emit("compaction", {"step": step, "tier": tier, "input_tokens": response.input_tokens})

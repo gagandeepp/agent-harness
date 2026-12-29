@@ -46,7 +46,7 @@ def commit(repo: Path, message: str) -> str:
 class ScriptedClient:
     """Stands in for the LLM: replays a fixed list of assistant turns and records what it was sent."""
 
-    def __init__(self, turns: list[Message], input_tokens: int = 10) -> None:
+    def __init__(self, turns: list[Message | ModelResponse | Exception], input_tokens: int = 10) -> None:
         self.turns = iter(turns)
         self.input_tokens = input_tokens
         self.seen: list[tuple[str, list[str]]] = []  # (system prompt, tool names) per call
@@ -58,6 +58,8 @@ class ScriptedClient:
         turn = next(self.turns)
         if isinstance(turn, Exception):  # a scripted outage
             raise turn
+        if isinstance(turn, ModelResponse):
+            return turn
         return ModelResponse(turn, input_tokens=self.input_tokens, output_tokens=5)
 
 
@@ -67,6 +69,11 @@ def call(name: str, /, **args: str) -> Message:
 
 def say(text: str) -> Message:
     return Message("assistant", text)
+
+
+def cut_off(message: Message) -> ModelResponse:
+    """The same turn, but the model hit its output limit while writing it."""
+    return ModelResponse(message, input_tokens=10, output_tokens=5, truncated=True)
 
 
 DONE = say("done")

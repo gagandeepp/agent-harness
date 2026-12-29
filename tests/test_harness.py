@@ -4,12 +4,13 @@ verification layers, and the trace."""
 import json
 import os
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from conftest import (
-    APPROVE, BUG, BUGFIX_TURNS, DONE, FIX_TURNS, REPRODUCE_TURNS, TEST_BUG, ScriptedClient, call, commit, events,
-    run_factory, say,
+    APPROVE, BUG, BUGFIX_TURNS, DONE, FIX_TURNS, REPRODUCE_TURNS, TEST_BUG, ScriptedClient, call, commit, cut_off,
+    events, run_factory, say,
 )
 
 from factory import FactoryError, verify
@@ -19,7 +20,7 @@ from factory.loop import Limits, run_agent
 from factory.sandbox import LocalSandbox
 from factory.state import RunState
 from factory.trace import render
-from factory.types import Message, ToolCall, ToolSpec
+from factory.types import Message, ModelResponse, ToolCall, ToolSpec
 from factory.workspace import deliver, git
 
 ECHO = ToolSpec(
@@ -75,6 +76,27 @@ def test_loop_warns_an_agent_that_repeats_itself_then_stops_it(tmp_path):
     assert "Try a different approach" in client.sent[3][-1].text  # after the third identical step
 
 
+@pytest.mark.parametrize("reply", [say("I have fin"), call("echo", text="hal"), say("")])
+def test_a_reply_cut_off_at_the_output_limit_is_neither_an_answer_nor_acted_on(tmp_path, reply):
+    client = ScriptedClient([call("echo", text="hi"), cut_off(reply), say("finished")])
+
+    result = agent(client, tmp_path)
+
+    assert (result.answer, result.stop_reason, result.steps) == ("finished", "answered", 3)
+    *before, note = client.sent[2]
+    assert before == client.sent[1]  # the half reply is not replayed, and nothing before it changed
+    assert note.role == "user" and "cut off" in note.text
+    log = EventLog(tmp_path / "events.jsonl").read()
+    assert [e["result"] for e in log if e["kind"] == "tool"] == ["hi"]
+    assert [e["truncated"] for e in log if e["kind"] == "model"] == [False, True, False]
+
+
+def test_an_agent_whose_every_reply_is_cut_off_is_stopped(tmp_path):
+    result = agent(ScriptedClient([cut_off(say("half"))] * 10), tmp_path)
+
+    assert (result.stop_reason, result.steps) == ("stuck", 5)
+
+
 # --- context ---
 
 def test_compaction_does_nothing_under_budget_or_with_only_recent_turns():
@@ -107,6 +129,42 @@ def test_compaction_summarises_when_clearing_is_not_enough():
     task, assistant, observation = context.messages()
     assert task.text.startswith("the task") and "Ran cmd 0 to 2" in task.text
     assert (assistant.text, observation.text) == ("thought 3", "x" * 1000 + " output 3")
+
+
+def test_a_note_from_the_harness_is_not_summarised_as_the_agents_own_words():
+    context = Context("the task")
+    context.add_note("your reply was cut off")
+    context.turns += long_context(2).turns
+    client = ScriptedClient([say("summary")])
+
+    compact(context, client, 4000, budget=1000, keep_recent=1)
+
+    assert "HARNESS: your reply was cut off" in client.sent[0][0].text
+
+
+@pytest.mark.parametrize("budget, tier", [(3000, "cleared"), (1000, "summarised")])
+def test_compaction_drops_the_adapters_record_of_every_turn_but_not_of_a_call(budget, tier):
+    # A model's thinking is only accepted back after the exact history it was produced from.
+    context = long_context(4)
+    for turn in context.turns:
+        (tool_call,) = turn[0].tool_calls
+        turn[0] = replace(turn[0], extra="thinking", tool_calls=(replace(tool_call, extra="signature"),))
+
+    assert compact(context, ScriptedClient([say("summary")]), 4000, budget, keep_recent=1)[0] == tier
+
+    turns = [m for m in context.messages() if m.role == "assistant"]
+    assert {m.extra for m in turns} == {None}
+    assert {c.extra for m in turns for c in m.tool_calls} == {"signature"}
+
+
+@pytest.mark.parametrize("summary", [cut_off(say("Ran cmd 0 and th")), say("")])
+def test_compaction_does_not_replace_work_with_a_summary_that_is_not_whole(summary):
+    context = long_context(4)
+
+    tier, summary_call = compact(context, ScriptedClient([summary]), 4000, budget=1000, keep_recent=1)
+
+    assert tier == "cleared" and summary_call.output_tokens == 5
+    assert [m.text for m in context.messages() if m.role == "assistant"] == [f"thought {n}" for n in range(4)]
 
 
 def test_loop_compacts_a_long_run_and_the_agent_continues_from_its_summary(tmp_path):
@@ -549,6 +607,17 @@ def test_trace_shows_the_timeline_and_per_agent_totals(target_repo, tmp_path):
     assert "write_file(path='test_bug.py', content=" in trace
     assert "GATE fix PASS" in trace
     totals = {line.split()[0]: line.split() for line in trace.splitlines()[-4:]}
-    # agent, model, calls, input tokens, output tokens, tool calls, tool errors
-    assert totals["reproduce"][:7] == ["reproduce", "fake:default", "3", "30", "15", "2", "1"]
+    # agent, model, calls, input tokens, how many of those were cached, output tokens, tool calls, tool errors
+    assert totals["reproduce"][:8] == ["reproduce", "fake:default", "3", "30", "0", "15", "2", "1"]
     assert totals["reviewer"][2] == "1"
+
+
+def test_trace_shows_what_came_from_a_cache_and_which_replies_were_cut_off(tmp_path):
+    cached = ModelResponse(call("echo", text="hi"), input_tokens=100, output_tokens=5, cached_tokens=80)
+    agent(ScriptedClient([cached, cut_off(say("half")), say("finished")]), tmp_path)
+
+    trace = render(EventLog(tmp_path / "events.jsonl").read())
+
+    assert "100 in (80 cached) / 5 out" in trace
+    assert trace.count("cut off at the output limit") == 1
+    assert trace.splitlines()[-1].split()[:6] == ["a", "m", "3", "120", "80", "15"]
