@@ -105,6 +105,13 @@ def load_permissions(file: Path) -> Permissions:
                 raise HarnessError(f"{file}: {text} is not a rule; write `tool` or `tool(pattern)`")
             rule = Rule(text, match[1], match[2])
             _check_spelling(file, rule)
+            # A deny rule is also tried on the whole command, so only an allow rule is dead this way.
+            if key == "allow" and rule.tool == "run" and not NOT_SIMPLE.isdisjoint(rule.pattern or ""):
+                raise HarnessError(
+                    f"{file}: {text}: an allow rule never admits a compound command (operators, "
+                    "redirections, substitutions, brackets, backslashes), so this would admit nothing; "
+                    "write one rule for each command"
+                )
             parsed.append(rule)
         return tuple(parsed)
 

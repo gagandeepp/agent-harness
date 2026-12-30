@@ -172,6 +172,18 @@ def test_a_pattern_that_can_never_match_is_rejected(tmp_path, rule):
         guarded(tmp_path, {"deny": [rule]})
 
 
+def test_an_allow_rule_for_a_compound_command_is_rejected_because_it_would_admit_nothing(tmp_path):
+    rule = "run(npm test && npm run lint)"
+
+    with pytest.raises(HarnessError, match=f"settings.json: {re.escape(rule)}: .*one rule for each command"):
+        guarded(tmp_path, {"allow": [rule]})
+
+
+def test_a_deny_rule_for_a_compound_command_loads_and_refuses_it(tmp_path):
+    with pytest.raises(PermissionDenied):
+        guarded(tmp_path, {"deny": ["run(npm test && npm run lint)"]})["run"].run(command="npm test && npm run lint")
+
+
 @pytest.mark.parametrize("rule", ["write_file(*)", "list_files(.)", "write_file(.github/*)", "write_file(*/secrets/*)"])
 def test_a_path_pattern_spelled_like_the_paths_it_is_matched_against_loads(tmp_path, rule):
     guarded(tmp_path, {"deny": [rule]})

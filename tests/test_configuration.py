@@ -3,7 +3,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import BUG, BUGFIX_TURNS, DONE, ScriptedClient, call, commit, events, run_harness
+from conftest import BUG, BUGFIX_TURNS, DONE, ScriptedClient, call, commit, events, run_harness, say
 
 from agent_harness import HarnessError
 from agent_harness.definitions import DEFAULTS, McpServerDef, load_definitions
@@ -255,3 +255,43 @@ def test_a_rule_that_names_no_real_agent_stops_the_run_before_any_model_call(tar
     with pytest.raises(HarnessError, match="reviwer"):
         run_harness(target_repo, tmp_path, lambda root: BUG, client, config_dir=tmp_path / "config")
     assert client.seen == []
+
+
+def test_rules_on_skill_delegate_and_mcp_tools_are_accepted_and_applied(target_repo, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_SERVER", FAKE_SERVER)
+    config = tmp_path / "config"
+    write_skill(config / "skills", "anti-slop", "Keep changes minimal", "No drive-by refactors.")
+    write_agent(config, "reproduce", f'description: d\ntools: {EDITING_TOOLS}, "mcp__fake__*"\nskills: "*"\nsubagents: explorer')
+    (config / "mcp.json").write_text(json.dumps(
+        {"mcpServers": {"fake": {"command": sys.executable, "args": ["${FAKE_SERVER}"]}}}
+    ))
+    write_settings(config, {"deny": ["skill", "delegate", "mcp__fake__echo"]})
+    client = ScriptedClient([
+        call("skill", name="anti-slop"),
+        call("delegate", agent="explorer", task="Where is add defined?"),
+        call("mcp__fake__echo", text="hi"),
+        *BUGFIX_TURNS,
+    ])
+
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, client, config_dir=config)
+
+    assert [event["denied"] for event in events(run, "tool")][:3] == ["skill", "delegate", "mcp__fake__echo"]
+
+
+def test_a_subagent_follows_its_own_rules_and_not_those_of_the_agent_that_called_it(target_repo, tmp_path):
+    write_settings(tmp_path / "config", {"agents": {"reproduce": {"deny": ["read_file"]}, "explorer": {"deny": ["search"]}}})
+    client = ScriptedClient([
+        call("delegate", agent="explorer", task="Where is add defined?"),
+        call("read_file", path="calc.py"), call("search", pattern="add"), say("calc.py"),  # the explorer
+        call("read_file", path="calc.py"), call("search", pattern="add"),
+        *BUGFIX_TURNS,
+    ])
+
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, client, config_dir=tmp_path / "config")
+
+    refused = {(e["agent"], e["name"]): e["denied"] for e in events(run, "tool") if e["name"] in ("read_file", "search")}
+    assert refused == {
+        ("explorer", "read_file"): "", ("explorer", "search"): "search",
+        ("reproduce", "read_file"): "read_file", ("reproduce", "search"): "",
+    }
+
