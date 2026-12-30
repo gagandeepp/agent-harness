@@ -123,8 +123,9 @@ class UserSandbox:
       It must be a full git dir, and not inside the checkout unless it is its `.git`, where the
       file tools do not go. The constructor also refuses it unless all of this holds:
       nothing in it is writable by the user; the user owns nothing in it; it holds no symbolic
-      link; and each folder above it is one the user cannot write, or is sticky with the user
-      owning neither it nor the next entry down.
+      link; and the user owns no folder above it, and can write one only if it is sticky. The
+      user must be able to read the git dir and the folders above it: the check works by
+      looking as that user, and refuses when it cannot look.
     - `workspace.py` and `verify.py` follow the checkout's own `.git` instead, so do not use them
       on a checkout this user can write. The CLI never does: it offers only `LocalSandbox` and
       `DockerSandbox`.
@@ -245,12 +246,11 @@ def replaceable(git_dir: Path, user: str, find: Callable[..., str]) -> str:
     child = git_dir
     for folder in git_dir.parents:
         only = ("-maxdepth", "0")
-        if find(str(folder), *only, "-writable", "-print"):
-            # In a sticky folder only an entry's owner, or the folder's, may rename or delete it.
-            if not find(str(folder), *only, "-perm", "-1000", "-print"):
-                return f"{user} can write {folder}, so it can replace {child}"
-            if hits := find(str(folder), str(child), *only, "-user", user, "-print").splitlines():
-                return f"{user} owns {hits[0]}, so it can replace {child}"
+        if find(str(folder), *only, "-user", user, "-print"):
+            return f"{user} owns {folder}, so it can replace {child}"
+        # In a sticky folder only an entry's owner, or the folder's, may rename or delete it.
+        if find(str(folder), *only, "-writable", "-print") and not find(str(folder), *only, "-perm", "-1000", "-print"):
+            return f"{user} can write {folder}, so it can replace {child}"
         child = folder
     return ""
 

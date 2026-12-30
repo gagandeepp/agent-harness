@@ -224,8 +224,10 @@ It does less than the Docker sandbox:
   - nothing in it is writable by the user;
   - the user owns nothing in it;
   - it holds no symbolic link;
-  - each folder above it is one the user cannot write, or is sticky with the user owning neither it
-    nor the next entry down.
+  - the user owns no folder above it, and can write one only if it is sticky.
+
+  The user must be able to read the git dir and the folders above it: the check works by looking as
+  that user, and it refuses when it cannot look.
 - `workspace.py` and `verify.py` follow the checkout's own `.git` instead, so do not use them on a
   checkout this user can write. The CLI never does: it offers only `LocalSandbox` and
   `DockerSandbox`.

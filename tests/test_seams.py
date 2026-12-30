@@ -413,7 +413,8 @@ GIT_DIR = Path("/srv/runs/git/r1")
     ({"writable": ["/srv/runs/git"]}, "agent can write /srv/runs/git, so it can replace /srv/runs/git/r1"),
     ({"writable": ["/srv"]}, "agent can write /srv, so it can replace /srv/runs"),
     ({"writable": ["/srv"], "sticky": ["/srv"]}, ""),
-    ({"writable": ["/srv"], "sticky": ["/srv"], "owned": ["/srv/runs"]}, "agent owns /srv/runs, so it can replace /srv/runs"),
+    ({"writable": ["/srv"], "sticky": ["/srv"], "owned": ["/srv/runs"]}, "agent owns /srv/runs, so it can replace /srv/runs/git"),
+    ({"owned": ["/srv/runs"]}, "agent owns /srv/runs, so it can replace /srv/runs/git"),
     ({"writable": ["/srv"], "sticky": ["/srv"], "owned": ["/srv"]}, "agent owns /srv, so it can replace /srv/runs"),
 ])
 def test_a_git_dir_is_safe_only_if_the_user_can_neither_change_nor_replace_it(described, reason):
