@@ -237,8 +237,9 @@ def other_user(tmp_path, monkeypatch):
     The fake sudo runs a command only when it is `env ...`. It must never run the `kill -KILL -- -1` it is
     handed: as the person running the tests, that would kill every process they own.
     Switches: a `denied` file makes sudo refuse, a `writable` file makes its stand-in for find report the path
-    it was asked about, a `broken` file makes find fail, and a number in the `busy` file is how many more
-    times pgrep finds a process of the user.
+    it was asked about, a `broken` file makes find fail, a number in the `busy` file is how many more
+    times pgrep finds a process of the user, and a `zombie` file makes pgrep find a dead one unless it is asked
+    for process states with `-r`. The stand-in for find fails unless it is started in `/`.
     """
     bin_dir, calls, busy = tmp_path / "bin", tmp_path / "calls", tmp_path / "busy"
     bin_dir.mkdir()
@@ -248,12 +249,14 @@ def other_user(tmp_path, monkeypatch):
         'while [ "$1" != "--" ]; do shift; done\nshift\n'
         'case "$1" in\n'
         '  env) exec "$@" ;;\n'
-        f'  find) if [ -e {tmp_path}/broken ]; then echo "find: boom" >&2; exit 2; fi\n'
+        '  find) if [ "$(pwd -P)" != / ]; then echo "find: started in $(pwd -P)" >&2; exit 1; fi\n'
+        f'        if [ -e {tmp_path}/broken ]; then echo "find: boom" >&2; exit 2; fi\n'
         f'        if [ -e {tmp_path}/writable ]; then echo "$2"; fi ;;\n'
         'esac\n'
     )
     (bin_dir / "pgrep").write_text(
-        f'#!/bin/sh\nleft=$(cat {busy} 2>/dev/null || echo 0)\n[ "$left" -gt 0 ] || exit 1\n'
+        f'#!/bin/sh\nif [ -e {tmp_path}/zombie ]; then case " $* " in *" -r "*) ;; *) exit 0 ;; esac; fi\n'
+        f'left=$(cat {busy} 2>/dev/null || echo 0)\n[ "$left" -gt 0 ] || exit 1\n'
         f'echo $((left - 1)) > {busy}\nexit 0\n'
     )
     for name in ("sudo", "pgrep"):
@@ -310,6 +313,20 @@ def test_user_sandbox_stops_the_run_when_the_users_processes_cannot_be_killed(tm
     with pytest.raises(HarnessError, match="agent"):
         box.run("true")
     assert other_user.read_text().splitlines().count(KILL) == 1 + sandbox.KILL_ATTEMPTS
+
+
+def test_user_sandbox_does_not_count_a_dead_process_nobody_has_reaped_as_running(tmp_path, other_user):
+    box = user_box(tmp_path)
+    (tmp_path / "zombie").touch()
+
+    assert box.run("true")[0] == 0
+    assert other_user.read_text().splitlines().count(KILL) == 1 + 1
+
+
+def test_user_sandbox_checks_the_git_dir_wherever_the_harness_was_started(tmp_path, monkeypatch, other_user):
+    monkeypatch.chdir(tmp_path)  # stands for a folder the sandbox user cannot enter
+
+    user_box(tmp_path)
 
 
 def test_the_run_tool_describes_the_sandbox_it_runs_in(tmp_path, other_user):

@@ -14,6 +14,8 @@ COMMAND_TIMEOUT = 900  # seconds
 TIMED_OUT = 124  # the exit code of a command that ran out of time, as `timeout` reports it
 KILL_ATTEMPTS = 5
 KILL_PAUSE = 0.1  # seconds, times the attempt number
+# Every process state but dead (Z, X): a killed process stays listed for good where nothing reaps orphans.
+LIVE_STATES = "D,I,P,R,S,T,t"
 DEADLINE_SLACK = 10  # seconds UserSandbox waits past a deadline for the user's side to enforce it
 
 
@@ -201,7 +203,8 @@ class UserSandbox:
             raise HarnessError(f"{reason}; the sandbox user must not be able to change or replace the git dir")
 
     def _find(self, *args: str) -> str:
-        done = _need(subprocess.run, [*self._as_user(), "find", *args], capture_output=True, text=True)
+        # From "/": find fails if it cannot return to where it started, and the user may not enter the harness's folder.
+        done = _need(subprocess.run, [*self._as_user(), "find", *args], cwd="/", capture_output=True, text=True)
         if done.returncode:
             raise HarnessError(f"cannot check what {self.user} can write: {done.stderr.strip()}")
         return done.stdout
@@ -211,7 +214,7 @@ class UserSandbox:
             # -1 is every process of whoever runs kill, so it must only ever run through sudo.
             _need(subprocess.run, [*self._as_user(), "/bin/kill", "-KILL", "--", "-1"], capture_output=True)
             # pgrep exits 1 when it finds nothing; a process can fork while it is being killed.
-            if _need(subprocess.run, ["pgrep", "-u", self.user], capture_output=True).returncode == 1:
+            if _need(subprocess.run, ["pgrep", "-r", LIVE_STATES, "-u", self.user], capture_output=True).returncode == 1:
                 return
             if attempt < KILL_ATTEMPTS:
                 time.sleep(KILL_PAUSE * attempt)
