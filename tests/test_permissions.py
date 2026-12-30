@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 
 import pytest
@@ -161,3 +162,34 @@ def test_a_pattern_for_a_tool_without_a_subject_is_rejected_even_if_nothing_vali
     with pytest.raises(HarnessError, match="remember"):
         guarded(tmp_path, {"deny": ["remember(secret*)"]})
 
+
+
+@pytest.mark.parametrize("rule", [
+    "write_file(.github/)", "write_file(/etc/*)", "write_file(./x/*)", "write_file(a/../b)", "write_file(a//b)",
+    "write_file( src/*)",
+])
+def test_a_path_pattern_that_can_never_match_is_rejected(tmp_path, rule):
+    with pytest.raises(HarnessError, match=re.escape(rule)):
+        guarded(tmp_path, {"deny": [rule]})
+
+
+@pytest.mark.parametrize("rule", ["write_file(*)", "list_files(.)", "write_file(.github/*)", "write_file(*/secrets/*)"])
+def test_a_path_pattern_spelled_like_the_paths_it_is_matched_against_loads(tmp_path, rule):
+    guarded(tmp_path, {"deny": [rule]})
+
+
+def test_brackets_in_a_path_pattern_name_a_folder_literally(tmp_path):
+    tools = guarded(tmp_path, {"deny": ["write_file(app/[id]/*)"]})
+
+    with pytest.raises(PermissionDenied):
+        tools["write_file"].run(path="app/[id]/page.tsx", content="x")
+    assert tools["write_file"].run(path="app/i/page.tsx", content="x") == "wrote app/i/page.tsx"
+
+
+@pytest.mark.parametrize("pattern, other", [("echo a?", "echo ab"), ("echo [ab]", "echo a")])
+def test_only_a_star_is_a_wildcard_in_a_command_pattern(tmp_path, pattern, other):
+    run = guarded(tmp_path, {"deny": [f"run({pattern})"]})["run"].run
+
+    with pytest.raises(PermissionDenied):
+        run(command=pattern)
+    assert run(command=other).startswith("exit code 0")

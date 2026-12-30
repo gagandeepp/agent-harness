@@ -67,6 +67,18 @@ def _check_pattern(file: Path, rule: Rule) -> None:
         raise HarnessError(f"{file}: {rule.text}: {rule.tool} takes no pattern")
 
 
+def _check_path_pattern(file: Path, rule: Rule) -> None:
+    """Reject a path pattern spelled unlike any subject: such a deny rule would silently do nothing."""
+    pattern = rule.pattern
+    if pattern is None or SUBJECTS.get(rule.tool) != "path" or pattern == ".":
+        return
+    # A leading or trailing slash and a doubled one all leave an empty part.
+    if pattern != pattern.strip() or any(part in ("", ".", "..") for part in pattern.split("/")):
+        raise HarnessError(
+            f"{file}: {rule.text}: write a path relative to the repository, such as src/* or src/a.py"
+        )
+
+
 def load_permissions(file: Path) -> Permissions:
     def table(value: object, where: str, keys: tuple[str, ...] | None = None) -> dict:
         if not isinstance(value, dict):
@@ -85,7 +97,9 @@ def load_permissions(file: Path) -> Permissions:
             match = RULE.fullmatch(text)
             if not match:
                 raise HarnessError(f"{file}: {text} is not a rule; write `tool` or `tool(pattern)`")
-            parsed.append(Rule(text, match[1], match[2]))
+            rule = Rule(text, match[1], match[2])
+            _check_path_pattern(file, rule)
+            parsed.append(rule)
         return tuple(parsed)
 
     def rule_set(entry: dict, where: str) -> RuleSet:
@@ -103,11 +117,17 @@ def load_permissions(file: Path) -> Permissions:
     return Permissions(file, rule_set(top, "permissions"), agents)
 
 
+def _wildcard(subject: str, pattern: str) -> bool:
+    """Whether `pattern` covers `subject`, where only `*` is a wildcard."""
+    # fnmatch also reads `?` and `[...]`; in a set of their own both are literal.
+    return fnmatchcase(subject, pattern.replace("[", "[[]").replace("?", "[?]"))
+
+
 def _matches(subject: str, pattern: str) -> bool:
-    if fnmatchcase(subject, pattern):
+    if _wildcard(subject, pattern):
         return True
     # `git push *` also covers `git push`, and `src/*` covers `src`.
-    return pattern.endswith((" *", "/*")) and fnmatchcase(subject, pattern[:-2])
+    return pattern.endswith((" *", "/*")) and _wildcard(subject, pattern[:-2])
 
 
 def _subjects(tool: str, args: Mapping[str, object], root: Path) -> tuple[str, list[str], str]:
