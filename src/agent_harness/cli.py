@@ -58,7 +58,7 @@ def main() -> None:
             "--model", required=True,
             help="provider:model for every agent that does not set its own, e.g. openai:<model-id>",
         )
-        command.add_argument("--config", type=Path, metavar="DIR", help="folder of agents, skills and mcp.json")
+        command.add_argument("--config", type=Path, metavar="DIR", help="folder of agents, skills, settings.json and mcp.json")
         command.add_argument(
             "--no-sandbox", action="store_true",
             help="run commands on this machine instead of in Docker (no isolation)",

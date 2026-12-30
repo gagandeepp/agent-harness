@@ -119,16 +119,23 @@ class UserSandbox:
     - `paused()` freezes nothing: it relies on no process of the user outliving a command. That
       holds only if the user has no way to start work later (cron, `at`, systemd user timers).
       The machine must not offer those to the user.
-    - You name `git_dir`, the git dir for this checkout; the built-in tools that run git use it.
+    - `/proc` must show this process the other user's processes (no `hidepid`), because that is
+      how the sandbox checks that nothing is left running.
+    - You name `git_dir`, the checkout's git dir; the built-in tools that run git use it.
       It must be a full git dir, and not inside the checkout unless it is its `.git`, where the
       file tools do not go. The constructor also refuses it unless all of this holds:
       nothing in it is writable by the user; the user owns nothing in it; it holds no symbolic
       link; and the user owns no folder above it, and can write one only if it is sticky. The
       user must be able to read the git dir and the folders above it: the check works by
       looking as that user, and refuses when it cannot look.
+    - That check covers the git dir itself, not places its files point to. A git dir that borrows
+      objects (`objects/info/alternates`), or whose config includes other files or names a hooks
+      folder, must point only at places the user cannot write.
     - `workspace.py` and `verify.py` follow the checkout's own `.git` instead, so do not use them
       on a checkout this user can write. The CLI never does: it offers only `LocalSandbox` and
       `DockerSandbox`.
+
+    It needs `sudo`, `ps`, `find`, `timeout` and `/bin/kill` on the machine.
     """
 
     run_note = "Anything still running when the command ends is killed."

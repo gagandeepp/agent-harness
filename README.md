@@ -269,7 +269,9 @@ It does less than the Docker sandbox:
 - Nothing is frozen while the harness touches the checkout: it relies on no process of the user
   outliving a command. That holds only if the user has no way to start work later (cron, `at`,
   systemd user timers), so the machine must not offer those to the user.
-- You name its git dir (the `git_dir` argument), and the built-in tools that run git use it. It
+- `/proc` must show the program the other user's processes (no `hidepid`), because that is how the
+  sandbox checks that nothing is left running.
+- You name the checkout's git dir (the `git_dir` argument), and the built-in tools that run git use it. It
   must be a full git dir, and not inside the checkout unless it is the checkout's `.git`, where the
   file tools do not go. The constructor also refuses it unless the user can neither change nor
   replace it:
@@ -280,9 +282,77 @@ It does less than the Docker sandbox:
 
   The user must be able to read the git dir and the folders above it: the check works by looking as
   that user, and it refuses when it cannot look.
+- That check covers the git dir itself, not places its files point to. A git dir that borrows
+  objects (`objects/info/alternates`), or whose config includes other files or names a hooks folder,
+  must point only at places the user cannot write.
 - `workspace.py` and `verify.py` follow the checkout's own `.git` instead, so do not use them on a
   checkout this user can write. The CLI never does: it offers only `LocalSandbox` and
   `DockerSandbox`.
+
+It needs `sudo`, `ps`, `find`, `timeout` and `/bin/kill` on the machine.
+
+## Using it as a library
+
+Another program can run the agent loop without the CLI or the pipelines. These are the names it
+may import, all under `agent_harness`:
+
+| Name | What it is |
+|---|---|
+| `loop.run_agent`, `loop.Limits` | One agent on one task, and its bounds |
+| `tools.build_tools`, `tools.ToolError` | The built-in tools, and the failure a tool reports to the model |
+| `sandbox.LocalSandbox`, `sandbox.DockerSandbox`, `sandbox.UserSandbox` | Where commands run |
+| `permissions.load_permissions`, `permissions.guard`, `permissions.PermissionDenied` | Rules from a `settings.json`, applied to a tool list |
+| `pipelines.MAX_ATTEMPTS` | How many attempts the pipelines give a stage |
+| `adapters.anthropic.AnthropicClient` | A client that also takes an `api_key` and an `effort` |
+| `events.EventSink`, `events.EventLog` | What the loop reports to, and the one that writes a file |
+| `types` | Messages, tool calls, tool specs and results |
+| `testing` | `ScriptedClient`, a fake model, with `call` and `say` to script it |
+| `HarnessError` | A run that cannot continue, such as a mistake in the configuration |
+
+You supply the event sink and the tool list. A sink is any object with `emit(kind, data)`.
+`events.jsonl` is written only if you pass an `EventLog`. The list is any list of `types.ToolSpec`:
+the built-in tools, your own, or both. A tool of your own raises `ToolError` for a failure the model
+can recover from.
+
+This runs without a key or a network:
+
+```python
+import tempfile
+from pathlib import Path
+
+from agent_harness.loop import run_agent
+from agent_harness.sandbox import LocalSandbox
+from agent_harness.testing import ScriptedClient, call, say
+from agent_harness.tools import build_tools
+from agent_harness.types import JsonObject
+
+
+class PrintSink:
+    def emit(self, kind: str, data: JsonObject) -> None:
+        print(kind, data.get("name", ""))
+
+
+with tempfile.TemporaryDirectory() as folder:
+    root = Path(folder, "checkout")
+    root.mkdir()
+    client = ScriptedClient([
+        call("write_file", path="hello.txt", content="hi\n"),
+        call("run", command="cat hello.txt"),
+        say("done"),
+    ])
+    tools = build_tools(root, LocalSandbox(root), notes=Path(folder, "notes.md"))
+    result = run_agent(client, "You are a coding agent.", "Write hello.txt.", tools, PrintSink(),
+                       agent="demo", model="scripted")
+    print(result.stop_reason, result.answer)
+```
+
+Around that:
+
+- Call the sandbox's `setup` (with a command or `None`) before the agent runs and `close` after it.
+  `DockerSandbox` disconnects the network in `setup`.
+- To apply rules, pass the list through `guard(tools, load_permissions(file), agent, root)` before
+  `run_agent`. `guard` does not notice a rule for a tool or agent that does not exist; call the loaded
+  permissions' `validate(agents, tools)`, with their names, for that.
 
 ## Evals
 
@@ -317,11 +387,12 @@ src/agent_harness/
   pipelines.py    stages, retries and checkpoints
   verify.py       the gates
   trace.py        timeline and cost table from events.jsonl
-  sandbox.py      Docker and local command execution
+  sandbox.py      command execution: Docker, this machine, or another user on it
   workspace.py    clone, branch, commit, push, draft PR
   repo_config.py  .agent-harness.toml and stack detection
   intake.py       Jira ticket or intent.md to a WorkItem
   evals.py        replay past tickets, scorecards, comparison
+  testing.py      a scripted fake model
   defaults/       built-in agents, system.md and settings.json
 docs/HARNESS.md   how each part works, with the test that shows it
 ```
