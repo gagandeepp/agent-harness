@@ -1,12 +1,15 @@
 """Where the agent's shell commands and the gates run."""
 
+import errno
+import io
+import os
 import subprocess
 import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from agent_harness import HarnessError
 
@@ -15,6 +18,7 @@ TIMED_OUT = 124  # the exit code of a command that ran out of time, as `timeout`
 KILL_ATTEMPTS = 5
 KILL_PAUSE = 0.1  # seconds, times the attempt number
 DEADLINE_SLACK = 10  # seconds UserSandbox waits past a deadline for the user's side to enforce it
+OUTPUT_KEPT = 64 * 1024  # bytes UserSandbox reads from each end of a command's output; more than the agent is shown
 
 
 class LocalSandbox:
@@ -128,6 +132,9 @@ class UserSandbox:
       link; and the user owns no folder above it, and can write one only if it is sticky. The
       user must be able to read the git dir and the folders above it: the check works by
       looking as that user, and refuses when it cannot look.
+    - The user must not be able to replace the checkout's folder either, by renaming it or a
+      folder above it: the file tools would follow a link put in its place. It may write and own
+      the checkout itself. The constructor refuses a checkout it could move.
     - That check covers the git dir itself, not places its files point to. A git dir that borrows
       objects (`objects/info/alternates`), or whose config includes other files or names a hooks
       folder, must point only at places the user cannot write.
@@ -150,6 +157,9 @@ class UserSandbox:
         if probe.returncode:
             raise HarnessError(f"cannot run commands as {user}: {probe.stderr.strip()}")
         self._check_git_dir(git_dir)
+        if reason := movable(root.resolve(), user, self._find):
+            # `confine` resolves the root on every call, so a link in its place would be followed.
+            raise HarnessError(f"{reason}; the sandbox user must not be able to replace the checkout")
         self._kill_all()  # an earlier run may have been stopped before it could clean up
 
     def setup(self, command: str | None) -> None:
@@ -159,7 +169,11 @@ class UserSandbox:
     def run(self, command: str) -> tuple[int, str]:
         pairs = [f"{key}={value}" for key, value in self.env.items()]
         # A file, not a pipe: a process the command left running would hold a pipe open.
-        with tempfile.TemporaryFile("w+", errors="replace") as output:
+        with tempfile.TemporaryFile() as output:
+            # /dev/stdout and /dev/stderr open this file anew, which checks its mode against the user.
+            # It has no name, so the mode lets nobody else reach it.
+            os.fchmod(output.fileno(), 0o666)
+            started = time.monotonic()
             # The user's own `timeout` enforces the deadline: this process may not be allowed to signal sudo's.
             process = _need(
                 subprocess.Popen,
@@ -176,16 +190,19 @@ class UserSandbox:
             except subprocess.TimeoutExpired:
                 expired = True
             finally:
+                elapsed = time.monotonic() - started
                 self._kill_all()
             if expired:
                 try:
                     process.wait(timeout=DEADLINE_SLACK)
                 except subprocess.TimeoutExpired:
                     raise HarnessError(f"a command run as {self.user} did not end when it was killed") from None
-            if expired or process.returncode == TIMED_OUT:
-                return TIMED_OUT, f"timed out after {COMMAND_TIMEOUT}s"
-            output.seek(0)
-            return process.returncode, output.read()
+            code, text = TIMED_OUT if expired else process.returncode, _both_ends(output)
+            # The command's own `timeout` exits 124 too, so the status alone does not say it was our deadline.
+            if expired or code == TIMED_OUT and elapsed >= COMMAND_TIMEOUT:
+                newline = "\n" if text and not text.endswith("\n") else ""
+                text = f"{text}{newline}timed out after {COMMAND_TIMEOUT}s"
+            return code, text
 
     def paused(self) -> AbstractContextManager[None]:
         return nullcontext()  # nothing to freeze: no process of the user outlives its command
@@ -262,14 +279,25 @@ def replaceable(git_dir: Path, user: str, find: Callable[..., str]) -> str:
     ):
         if hits := find(str(git_dir), *test, "-print", "-quit").splitlines():
             return reason.format(user=user, hit=hits[0])
-    child = git_dir
-    for folder in git_dir.parents:
-        only = ("-maxdepth", "0")
+    return movable(git_dir, user, find)
+
+
+def movable(path: Path, user: str, find: Callable[..., str]) -> str:
+    """Why `user` could rename `path`, or a folder above it, and put something else there, or "" if it cannot.
+
+    What `user` may do inside `path` does not count. `find` is as for `replaceable`.
+    """
+    only = ("-maxdepth", "0")
+    child = path
+    for folder in path.parents:
         if find(str(folder), *only, "-user", user, "-print"):
             return f"{user} owns {folder}, so it can replace {child}"
-        # In a sticky folder only an entry's owner, or the folder's, may rename or delete it.
-        if find(str(folder), *only, "-writable", "-print") and not find(str(folder), *only, "-perm", "-1000", "-print"):
-            return f"{user} can write {folder}, so it can replace {child}"
+        if find(str(folder), *only, "-writable", "-print"):
+            if not find(str(folder), *only, "-perm", "-1000", "-print"):
+                return f"{user} can write {folder}, so it can replace {child}"
+            # In a sticky folder only an entry's owner, or the folder's, may rename or delete it.
+            if find(str(child), *only, "-user", user, "-print"):
+                return f"{user} owns {child} and can write {folder}, so it can replace {child}"
         child = folder
     return ""
 
@@ -278,8 +306,31 @@ def _need(start: Callable[..., Any], argv: list[str], **options: Any) -> Any:
     """`subprocess.run` or `Popen` for a program UserSandbox cannot do without."""
     try:
         return start(argv, **options)
-    except FileNotFoundError:
-        raise HarnessError(f"{argv[0]} is not installed; UserSandbox needs it") from None
+    except OSError as error:
+        # The command is too long and nothing was started: the model can recover by sending a shorter one.
+        if error.errno == errno.E2BIG:
+            raise
+        # Anything else must not reach the model as a failed command: the user's processes may still be running.
+        missing = isinstance(error, FileNotFoundError) and error.filename == argv[0]
+        problem = "is not installed" if missing else f"could not be run: {error}"
+        raise HarnessError(f"{argv[0]} {problem}; UserSandbox needs it") from None
+
+
+def _both_ends(file: IO[bytes]) -> str:
+    """What is in `file`, without its middle if it is long: a command can make it huge at no cost to itself."""
+    size = file.seek(0, os.SEEK_END)
+    file.seek(0)
+    if size <= 2 * OUTPUT_KEPT:
+        return _decode(file.read(size))
+    head = file.read(OUTPUT_KEPT)
+    file.seek(size - OUTPUT_KEPT)
+    gap = f"\n... [{size - 2 * OUTPUT_KEPT} bytes left out] ...\n"
+    return _decode(head) + gap + _decode(file.read(OUTPUT_KEPT))
+
+
+def _decode(data: bytes) -> str:
+    # As `text=True` reads it in the other sandboxes, line endings included.
+    return io.TextIOWrapper(io.BytesIO(data), errors="replace").read()
 
 
 def _check_setup(command: str, code: int, output: str) -> None:

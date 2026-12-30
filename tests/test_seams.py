@@ -1,4 +1,5 @@
 import os
+import signal
 import subprocess
 from contextlib import nullcontext
 from pathlib import Path
@@ -493,3 +494,221 @@ def test_user_sandbox_refuses_a_git_dir_the_file_tools_could_reach(tmp_path, oth
 
     with pytest.raises(HarnessError, match="inside the checkout"):
         UserSandbox(tmp_path, "agent", {}, inside)
+
+
+def test_user_sandbox_stops_the_run_when_it_cannot_start_the_kill(tmp_path, monkeypatch, other_user):
+    box = user_box(tmp_path)
+    tools = build_tools(tmp_path, box, tmp_path / "notes.md")
+    client = ScriptedClient([call("run", command="true"), say("carried on")])
+    real_run = subprocess.run
+
+    def no_fork_for_the_kill(argv, **options):
+        if "/bin/kill" in argv:
+            raise BlockingIOError(11, "Resource temporarily unavailable")
+        return real_run(argv, **options)
+
+    monkeypatch.setattr(sandbox.subprocess, "run", no_fork_for_the_kill)
+
+    with pytest.raises(HarnessError, match="sudo could not be run: .*Resource temporarily unavailable"):
+        run_agent(client, "system", "the task", tools, EventLog(tmp_path / "events.jsonl"), "a", "m", Limits())
+
+
+def test_user_sandbox_does_not_blame_a_missing_checkout_on_a_missing_program(tmp_path, other_user):
+    root = tmp_path / "repo"
+    root.mkdir()
+    box = user_box(root)
+    root.rmdir()
+
+    with pytest.raises(HarnessError) as stopped:
+        box.run("true")
+    assert "not installed" not in str(stopped.value)
+    assert str(root) in str(stopped.value)
+
+
+def test_a_command_too_long_for_the_system_is_reported_to_the_agent(tmp_path, other_user):
+    tools = build_tools(tmp_path, user_box(tmp_path), tmp_path / "notes.md")
+    client = ScriptedClient([call("run", command="x" * 200_000), say("finished")])
+
+    result = run_agent(client, "system", "the task", tools, EventLog(tmp_path / "events.jsonl"), "a", "m", Limits())
+
+    assert result.answer == "finished"
+    observation = client.sent[1][-1].text
+    assert observation.startswith("error: ") and "Argument list too long" in observation
+
+
+CHECKOUT = Path("/srv/runs/work/r1")
+
+
+@pytest.mark.parametrize("described, reason", [
+    ({}, ""),
+    ({"writable": ["/srv/runs/work/r1"], "owned": ["/srv/runs/work/r1"]}, ""),  # it may work on the checkout
+    ({"writable": ["/srv/runs/work"]}, "agent can write /srv/runs/work, so it can replace /srv/runs/work/r1"),
+    ({"writable": ["/srv/runs/work"], "sticky": ["/srv/runs/work"]}, ""),
+    (
+        {"writable": ["/srv/runs/work"], "sticky": ["/srv/runs/work"], "owned": ["/srv/runs/work/r1"]},
+        "agent owns /srv/runs/work/r1 and can write /srv/runs/work, so it can replace /srv/runs/work/r1",
+    ),
+    ({"owned": ["/srv/runs/work"]}, "agent owns /srv/runs/work, so it can replace /srv/runs/work/r1"),
+    ({"writable": ["/srv"], "sticky": ["/srv"], "owned": ["/srv/runs"]}, "agent owns /srv/runs, so it can replace /srv/runs/work"),
+])
+def test_a_checkout_is_safe_only_if_the_user_cannot_move_it_or_a_folder_above_it(described, reason):
+    why = sandbox.movable(CHECKOUT, "agent", described_find(**described))
+
+    assert why.startswith(reason) if reason else why == ""
+
+
+def test_user_sandbox_refuses_a_checkout_the_user_could_replace(tmp_path, monkeypatch, other_user):
+    root = tmp_path / "work" / "repo"
+    root.mkdir(parents=True)
+    (tmp_path / "git").mkdir()
+    find = described_find(writable=[str(tmp_path / "work")])
+    monkeypatch.setattr(UserSandbox, "_find", lambda self, *args: find(*args))
+
+    with pytest.raises(HarnessError, match="agent can write .*/work, so it can replace .*/repo; .*replace the checkout"):
+        UserSandbox(root, "agent", {}, tmp_path / "git")
+    assert KILL not in other_user.read_text().splitlines()
+
+
+def test_user_sandbox_keeps_the_output_of_a_command_that_exits_124_on_its_own(tmp_path, other_user):
+    box = user_box(tmp_path)
+
+    assert box.run("echo '3 failed'; timeout 1 sleep 5") == (TIMED_OUT, "3 failed\n")
+
+
+def test_user_sandbox_keeps_what_a_command_printed_before_it_ran_out_of_time(tmp_path, monkeypatch, other_user):
+    monkeypatch.setattr(sandbox, "COMMAND_TIMEOUT", 1)
+    box = user_box(tmp_path)
+
+    assert box.run("echo started; exec sleep 30") == (TIMED_OUT, "started\ntimed out after 1s")
+
+
+def test_user_sandbox_reads_only_both_ends_of_a_huge_output(tmp_path, other_user):
+    box = user_box(tmp_path)
+    huge = "echo first; python3 -c 'import os; os.ftruncate(1, 1 << 40); os.lseek(1, 0, 2); os.write(1, b\"last\")'"
+
+    code, output = box.run(huge)
+
+    assert code == 0
+    assert output.startswith("first\n") and output.endswith("last")
+    assert f"{(1 << 40) + 4 - 2 * sandbox.OUTPUT_KEPT} bytes left out" in output
+    assert len(output) < 2 * sandbox.OUTPUT_KEPT + 100
+
+
+def test_user_sandbox_returns_ordinary_output_as_it_was_printed(tmp_path, other_user):
+    box = user_box(tmp_path)
+
+    assert box.run("printf 'a\\n\\377b\\n'") == (0, "a\n\ufffdb\n")
+
+
+def test_user_sandbox_lets_the_command_open_its_own_output_again(tmp_path, other_user):
+    box = user_box(tmp_path)
+
+    assert box.run("stat -L -c %a /dev/stdout") == (0, "666\n")
+
+
+def test_closing_a_user_sandbox_kills_what_the_user_is_running(tmp_path, other_user):
+    box = user_box(tmp_path)
+
+    box.close()
+
+    assert other_user.read_text().splitlines().count(KILL) == 1 + 1
+
+
+def test_user_sandbox_kills_even_when_the_wait_for_a_command_is_interrupted(tmp_path, monkeypatch, other_user):
+    box = user_box(tmp_path)
+
+    class Interrupted(subprocess.Popen):
+        def wait(self, timeout=None):
+            code = super().wait(timeout)
+            if "env" in self.args:
+                raise KeyboardInterrupt
+            return code
+
+    monkeypatch.setattr(sandbox.subprocess, "Popen", Interrupted)
+
+    with pytest.raises(KeyboardInterrupt):
+        box.run("true")
+    assert other_user.read_text().splitlines()[-1] == KILL
+
+
+def test_user_sandbox_uses_where_a_linked_git_dir_leads(tmp_path, other_user):
+    root, real, link = tmp_path / "repo", tmp_path / "real.git", tmp_path / "link.git"
+    root.mkdir()
+    real.mkdir()
+    link.symlink_to(real)
+
+    box = UserSandbox(root, "agent", {}, link)
+
+    assert box.git_env["GIT_DIR"] == str(real)
+    assert f"-n -u agent -- find {real} -writable -print -quit" in other_user.read_text().splitlines()
+
+
+def test_the_checks_of_what_a_user_can_replace_hold_with_the_real_find(tmp_path):
+    def find(*args):  # as whoever runs the tests, without sudo
+        return subprocess.run(["find", *args], cwd="/", capture_output=True, text=True, check=True).stdout
+
+    folder = tmp_path / "shared"
+    git_dir = folder / "repo.git"
+    git_dir.mkdir(parents=True)
+    git_dir.chmod(0o500)
+    # "nobody" owns nothing here, so ownership does not answer before the modes are looked at.
+    folder.chmod(0o1700)
+    assert sandbox.replaceable(git_dir, "nobody", find) == f"nobody can write {tmp_path}, so it can replace {folder}"
+    folder.chmod(0o700)
+    assert sandbox.replaceable(git_dir, "nobody", find) == f"nobody can write {folder}, so it can replace {git_dir}"
+
+
+@pytest.fixture
+def started(monkeypatch):
+    """The processes a sandbox starts for its commands, so that a test can reap one that outlived its call."""
+    processes = []
+
+    class Recorded(subprocess.Popen):
+        def __init__(self, args, **options):
+            super().__init__(args, **options)
+            if "env" in args:
+                processes.append(self)
+
+    monkeypatch.setattr(sandbox.subprocess, "Popen", Recorded)
+    return processes
+
+
+def test_user_sandbox_waits_a_little_longer_for_a_command_that_ignores_its_deadline(tmp_path, monkeypatch, other_user):
+    monkeypatch.setattr(sandbox, "COMMAND_TIMEOUT", 0.3)
+    monkeypatch.setattr(sandbox, "DEADLINE_SLACK", 0.7)
+    box = user_box(tmp_path)
+
+    # Still running after the first wait of 1s, over before the second one ends at 1.7s.
+    assert box.run("trap '' TERM; echo on; exec sleep 1.3") == (TIMED_OUT, "on\ntimed out after 0.3s")
+
+
+def test_user_sandbox_stops_the_run_when_a_command_does_not_end_when_killed(tmp_path, monkeypatch, other_user, started):
+    monkeypatch.setattr(sandbox, "COMMAND_TIMEOUT", 0.3)
+    monkeypatch.setattr(sandbox, "DEADLINE_SLACK", 0.3)
+    box = user_box(tmp_path)
+
+    try:
+        with pytest.raises(HarnessError, match="did not end when it was killed"):
+            box.run("trap '' TERM; echo $$ > pid; exec sleep 30")  # the fake sudo kills nothing
+    finally:
+        os.kill(int((tmp_path / "pid").read_text()), signal.SIGKILL)
+        started[-1].wait(timeout=5)
+
+
+def test_a_user_sandbox_whose_setup_command_fails_says_so(tmp_path, other_user):
+    box = user_box(tmp_path)
+
+    with pytest.raises(HarnessError, match="setup command `echo no; exit 3` exited 3:\nno"):
+        box.setup("echo no; exit 3")
+
+
+def test_the_git_dir_given_to_the_tools_wins_over_the_sandboxs(tmp_path, other_user):
+    root, git_dir = tmp_path / "repo", tmp_path / "real.git"
+    root.mkdir()
+    (root / "a.py").write_text("x\n")
+    subprocess.run(["git", "init", "-q", f"--separate-git-dir={git_dir}"], cwd=root, check=True)
+    box = user_box(root)  # its own git dir is an empty folder
+    env = {"GIT_DIR": str(git_dir), "GIT_WORK_TREE": str(root)}
+    tools = {spec.name: spec for spec in build_tools(root, box, tmp_path / "notes.md", git_env=env)}
+
+    assert tools["list_files"].run() == "a.py\n"
