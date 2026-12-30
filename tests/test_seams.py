@@ -232,14 +232,14 @@ def test_the_git_tools_use_the_git_dir_they_are_given_whatever_the_checkout_says
 
 @pytest.fixture
 def other_user(tmp_path, monkeypatch):
-    """Stand-ins for sudo and pgrep. Returns the file that records every sudo call.
+    """Stand-ins for sudo and ps. Returns the file that records every sudo call.
 
     The fake sudo runs a command only when it is `env ...`. It must never run the `kill -KILL -- -1` it is
     handed: as the person running the tests, that would kill every process they own.
     Switches: a `denied` file makes sudo refuse, a `writable` file makes its stand-in for find report the path
-    it was asked about, a `broken` file makes find fail, a number in the `busy` file is how many more
-    times pgrep finds a process of the user, and a `zombie` file makes pgrep find a dead one unless it is asked
-    for process states with `-r`. The stand-in for find fails unless it is started in `/`.
+    it was asked about, and a `broken` file makes find fail. A number in the `busy` file is how many more times
+    ps lists a live thread of the user, a `zombie` file makes it list a dead one as well, and a `blind` file makes
+    it fail. The stand-in for find fails unless it is started in `/`.
     """
     bin_dir, calls, busy = tmp_path / "bin", tmp_path / "calls", tmp_path / "busy"
     bin_dir.mkdir()
@@ -254,12 +254,14 @@ def other_user(tmp_path, monkeypatch):
         f'        if [ -e {tmp_path}/writable ]; then echo "$2"; fi ;;\n'
         'esac\n'
     )
-    (bin_dir / "pgrep").write_text(
-        f'#!/bin/sh\nif [ -e {tmp_path}/zombie ]; then case " $* " in *" -r "*) ;; *) exit 0 ;; esac; fi\n'
-        f'left=$(cat {busy} 2>/dev/null || echo 0)\n[ "$left" -gt 0 ] || exit 1\n'
-        f'echo $((left - 1)) > {busy}\nexit 0\n'
+    (bin_dir / "ps").write_text(
+        f'#!/bin/sh\nif [ -e {tmp_path}/blind ]; then echo "ps: boom" >&2; exit 1; fi\n'
+        f'found=1\nif [ -e {tmp_path}/zombie ]; then echo Z; found=0; fi\n'
+        f'left=$(cat {busy} 2>/dev/null || echo 0)\n'
+        f'if [ "$left" -gt 0 ]; then echo $((left - 1)) > {busy}; echo S; found=0; fi\n'
+        'exit $found\n'
     )
-    for name in ("sudo", "pgrep"):
+    for name in ("sudo", "ps"):
         (bin_dir / name).chmod(0o755)
     monkeypatch.setenv("PATH", str(bin_dir), prepend=":")
     monkeypatch.setattr(sandbox, "KILL_PAUSE", 0)
@@ -321,6 +323,23 @@ def test_user_sandbox_does_not_count_a_dead_process_nobody_has_reaped_as_running
 
     assert box.run("true")[0] == 0
     assert other_user.read_text().splitlines().count(KILL) == 1 + 1
+
+
+def test_user_sandbox_counts_a_process_whose_main_thread_is_dead_but_has_a_live_one_as_running(tmp_path, other_user):
+    box = user_box(tmp_path)
+    (tmp_path / "zombie").touch()  # the dead main thread
+    (tmp_path / "busy").write_text("99")  # the thread still running
+
+    with pytest.raises(HarnessError, match="agent"):
+        box.run("true")
+    assert other_user.read_text().splitlines().count(KILL) == 1 + sandbox.KILL_ATTEMPTS
+
+
+def test_user_sandbox_refuses_when_it_cannot_tell_what_is_running(tmp_path, other_user):
+    (tmp_path / "blind").touch()  # the stand-in for ps fails
+
+    with pytest.raises(HarnessError, match="cannot list the processes of agent: ps: boom"):
+        user_box(tmp_path)
 
 
 def test_user_sandbox_checks_the_git_dir_wherever_the_harness_was_started(tmp_path, monkeypatch, other_user):

@@ -14,8 +14,6 @@ COMMAND_TIMEOUT = 900  # seconds
 TIMED_OUT = 124  # the exit code of a command that ran out of time, as `timeout` reports it
 KILL_ATTEMPTS = 5
 KILL_PAUSE = 0.1  # seconds, times the attempt number
-# Every process state but dead (Z, X): a killed process stays listed for good where nothing reaps orphans.
-LIVE_STATES = "D,I,P,R,S,T,t"
 DEADLINE_SLACK = 10  # seconds UserSandbox waits past a deadline for the user's side to enforce it
 
 
@@ -213,12 +211,23 @@ class UserSandbox:
         for attempt in range(1, KILL_ATTEMPTS + 1):
             # -1 is every process of whoever runs kill, so it must only ever run through sudo.
             _need(subprocess.run, [*self._as_user(), "/bin/kill", "-KILL", "--", "-1"], capture_output=True)
-            # pgrep exits 1 when it finds nothing; a process can fork while it is being killed.
-            if _need(subprocess.run, ["pgrep", "-r", LIVE_STATES, "-u", self.user], capture_output=True).returncode == 1:
+            if not self._still_running():  # a process can fork while it is being killed
                 return
             if attempt < KILL_ATTEMPTS:
                 time.sleep(KILL_PAUSE * attempt)
         raise HarnessError(f"could not kill the processes of user {self.user}")
+
+    def _still_running(self) -> bool:
+        """Whether any thread of the user is alive.
+
+        Threads, not processes: a process whose main thread has ended is listed as dead while its other
+        threads run on. Dead ones (Z, X) do not count: where nothing reaps orphans they stay listed for good.
+        """
+        done = _need(subprocess.run, ["ps", "-L", "-u", self.user, "-o", "s="], capture_output=True, text=True)
+        # ps exits 1, saying nothing, when the user has no processes.
+        if done.stderr or done.returncode not in (0, 1):
+            raise HarnessError(f"cannot list the processes of {self.user}: {done.stderr.strip()}")
+        return any(state not in ("Z", "X") for state in done.stdout.split())
 
 
 Sandbox = LocalSandbox | DockerSandbox | UserSandbox
