@@ -13,6 +13,7 @@ from agent_harness.intake import WorkItem
 from agent_harness.loop import Limits, run_agent
 from agent_harness.mcp import McpServer
 from agent_harness.model import ModelClient, check_effort
+from agent_harness.permissions import guard
 from agent_harness.repo_config import RepoConfig, load_repo_config
 from agent_harness.sandbox import DockerSandbox, LocalSandbox, Sandbox
 from agent_harness.state import RunState
@@ -99,6 +100,9 @@ def open_run(
             run_dir, state, root, config, definitions, tools, default_model, client_for,
             sandbox, log, approve, limits,
         )
+        definitions.permissions.validate(
+            agents=definitions.agents, tools=[*(tool.name for tool in tools), "skill", "delegate"]
+        )
         for agent in definitions.agents.values():
             _assemble(run, agent, is_subagent=False)  # fail on a bad definition now, not mid-run
             check_effort(agent.model or default_model, agent.effort)
@@ -119,7 +123,7 @@ def run_named_agent(run: Run, name: str, task: str, is_subagent: bool = False) -
 
 
 def _assemble(run: Run, agent: AgentDef, is_subagent: bool) -> tuple[str, list[ToolSpec]]:
-    """The system prompt and tools this agent's definition grants it."""
+    """The system prompt and tools this agent's definition grants it, under the permission rules."""
     definitions = run.definitions
     allowed = _select((tool.name for tool in run.tools), agent.tools, "tool", agent.name)
     tools = [tool for tool in run.tools if tool.name in allowed]
@@ -140,7 +144,7 @@ def _assemble(run: Run, agent: AgentDef, is_subagent: bool) -> tuple[str, list[T
             "# Subagents\n\nHand a self-contained task to one with the `delegate` tool. It knows nothing "
             f"of this conversation, and only its final answer comes back.\n\n{listing}"
         )
-    return "\n\n".join(system), tools
+    return "\n\n".join(system), guard(tools, definitions.permissions, agent.name, run.root)
 
 
 def _select(available: Iterable[str], patterns: tuple[str, ...], kind: str, agent: str) -> list[str]:

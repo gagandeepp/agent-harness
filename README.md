@@ -66,6 +66,7 @@ my-harness/
   system.md            rules every agent gets
   agents/<name>.md     one file per agent
   skills/<name>/SKILL.md
+  settings.json        permission rules
   mcp.json
 ```
 
@@ -155,6 +156,49 @@ Two things to know:
 - MCP servers run on this machine, outside the sandbox, with the credentials you give them.
   A tool that writes (opens a PR, comments on a ticket) does so even in `shadow` mode. Grant
   read tools by pattern and write tools by exact name.
+
+## Permissions
+
+An agent's `tools` line says which tools it has; `settings.json` limits what it may do with them.
+
+```json
+{
+  "permissions": {
+    "allow": [],
+    "deny": ["write_file(.github/*)", "edit_file(.github/*)", "run(git push *)"],
+    "agents": {
+      "fix": { "allow": ["run(git diff *)", "run(git log *)"] }
+    }
+  }
+}
+```
+
+A rule is a tool name (`run`), which covers every call to it, or `tool(pattern)`. The pattern is
+matched against the command of `run`, the pattern of `search`, and the path of `read_file`,
+`write_file`, `edit_file` and `list_files`. Other tools take no pattern.
+
+- `*` is the only wildcard. A path is written relative to the repository (`src/*`, which also covers
+  `src`); a rule that could never match is rejected when the run starts, as is one naming an agent or
+  tool that does not exist. Paths are compared without regard to case. `run(git push *)` also covers
+  `git push`.
+- The top-level rules apply to every agent, and those under `agents` are added for that one. A call
+  that a deny rule matches is refused, whatever allows it. Once an agent has an allow rule for a
+  tool, only the calls its allow rules admit get through; without one, only deny rules limit it.
+- An allow rule on `run` with a pattern never admits a compound command: one with `;`, `&`, `|`, a
+  redirection, a substitution, a bracket, a backslash or a second line. An allow rule without a
+  pattern (`run`) admits every call, compound commands included.
+- A trailing `*` in an allow rule admits every option: `run(git diff *)` also admits
+  `git diff --output=file`, which writes a file. An agent with such a rule is not read-only.
+- Rules on `run` compare text. A deny rule is advisory: other spacing, quoting or a wrapper command
+  gets round it. Use an allow list to restrict commands, and the sandbox as the boundary.
+- A path rule judges the path that was asked for. A denied folder can still show up in what
+  `list_files`, `search` or `run` return.
+- Under a path rule, `list_files` accepts only a plain path, without wildcards or links.
+- A subagent follows its own rules, not those of the agent that called it.
+
+A refused call comes back to the agent as an `error:` result, and its `tool` event in `events.jsonl`
+names the rule in `denied`. A `settings.json` in your config folder replaces the built-in one, which
+has no rules, as a whole. The target repo cannot supply the file.
 
 ## The target repo
 
@@ -258,7 +302,8 @@ src/agent_harness/
   context.py      conversation compaction
   tools.py        the built-in tools
   mcp.py          stdio MCP client
-  definitions.py  loads agents, skills and mcp.json
+  definitions.py  loads agents, skills, settings.json and mcp.json
+  permissions.py  allow and deny rules for tool calls
   runtime.py      a run: assembles each agent's prompt and tools; skill and delegate tools; notes
   state.py        checkpoints for resume
   pipelines.py    stages, retries and checkpoints
@@ -269,7 +314,7 @@ src/agent_harness/
   repo_config.py  .agent-harness.toml and stack detection
   intake.py       Jira ticket or intent.md to a WorkItem
   evals.py        replay past tickets, scorecards, comparison
-  defaults/       built-in agents and system.md
+  defaults/       built-in agents, system.md and settings.json
 docs/HARNESS.md   how each part works, with the test that shows it
 ```
 

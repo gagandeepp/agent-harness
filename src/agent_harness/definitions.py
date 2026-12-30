@@ -1,9 +1,9 @@
 """Loads what the operator configures: agents, skills, and MCP servers.
 
 Built-in agents ship in `defaults/`. A config folder (`--config DIR`) can replace any of them by
-file name and add agents, skills, a `system.md`, and an `mcp.json`. The target repo can add skills
-under `.agent-harness/skills/`, and nothing else: agents and MCP servers decide what runs on this
-machine, so they stay with the operator.
+file name and add agents, skills, a `system.md`, a `settings.json` (permission rules), and an
+`mcp.json`. The target repo can add skills under `.agent-harness/skills/`, and nothing else: agents,
+permissions and MCP servers decide what runs on this machine, so they stay with the operator.
 """
 
 import json
@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from agent_harness import HarnessError
+from agent_harness.permissions import Permissions, load_permissions
 
 DEFAULTS = Path(__file__).parent / "defaults"
 AGENT_FIELDS = {"name", "description", "tools", "skills", "subagents", "model", "effort"}
@@ -51,6 +52,7 @@ class Definitions:
     agents: dict[str, AgentDef]
     skills: dict[str, Skill]
     mcp_servers: list[McpServerDef]
+    permissions: Permissions
 
 
 def load_definitions(config_dir: Path | None, repo_root: Path) -> Definitions:
@@ -75,13 +77,16 @@ def load_definitions(config_dir: Path | None, repo_root: Path) -> Definitions:
                 raise HarnessError(f"{file.parent} is a link that leads outside the repository")
             skills[file.parent.name] = Skill(file.parent.name, fields["description"], resolved)
 
-    system = next(layer / "system.md" for layer in reversed(layers) if (layer / "system.md").is_file())
+    def last(name: str) -> Path:
+        return next(layer / name for layer in reversed(layers) if (layer / name).is_file())
+
     mcp_file = config_dir / "mcp.json" if config_dir else None
     return Definitions(
-        system.read_text().strip(),
+        last("system.md").read_text().strip(),
         agents,
         skills,
         _load_mcp(mcp_file) if mcp_file and mcp_file.is_file() else [],
+        load_permissions(last("settings.json")),
     )
 
 

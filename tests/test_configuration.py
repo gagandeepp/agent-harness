@@ -6,8 +6,9 @@ import pytest
 from conftest import BUG, BUGFIX_TURNS, DONE, ScriptedClient, call, commit, events, run_harness
 
 from agent_harness import HarnessError
-from agent_harness.definitions import McpServerDef, load_definitions
+from agent_harness.definitions import DEFAULTS, McpServerDef, load_definitions
 from agent_harness.mcp import McpServer
+from agent_harness.permissions import load_permissions
 from agent_harness.tools import ToolError
 from agent_harness.types import Message
 
@@ -218,3 +219,39 @@ def test_mcp_config_with_an_unset_variable_or_a_remote_url_is_rejected(tmp_path)
     (tmp_path / "mcp.json").write_text(json.dumps({"mcpServers": {"a": {"url": "https://example.com/mcp"}}}))
     with pytest.raises(HarnessError, match="Only stdio servers are supported"):
         load_definitions(tmp_path, tmp_path)
+
+
+def write_settings(config_dir: Path, permissions: dict) -> None:
+    config_dir.mkdir(parents=True, exist_ok=True)
+    (config_dir / "settings.json").write_text(json.dumps({"permissions": permissions}))
+
+
+def test_settings_come_from_the_config_folder_or_the_built_in_file_and_never_from_the_target_repo(target_repo, tmp_path):
+    (target_repo / ".agent-harness").mkdir()
+    for inside in (target_repo, target_repo / ".agent-harness"):
+        (inside / "settings.json").write_text('{"permissions": {"deny": ["read_file"]}}')
+    write_settings(tmp_path / "config", {"deny": ["run(git push *)"]})
+
+    configured = load_definitions(tmp_path / "config", target_repo).permissions
+    assert configured == load_permissions(tmp_path / "config" / "settings.json")
+    assert load_definitions(None, target_repo).permissions == load_permissions(DEFAULTS / "settings.json")
+
+
+def test_a_call_the_settings_refuse_reaches_the_agent_as_an_error_and_is_marked_in_the_log(target_repo, tmp_path):
+    write_settings(tmp_path / "config", {"agents": {"reproduce": {"deny": ["write_file(blocked.txt)"]}}})
+    client = ScriptedClient([call("write_file", path="blocked.txt", content="x"), *BUGFIX_TURNS])
+
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, client, config_dir=tmp_path / "config")
+
+    assert client.sent[1][-1].text == "error: not permitted by settings.json: write_file(blocked.txt)"
+    assert not (run.root / "blocked.txt").exists()
+    assert [event["denied"] for event in events(run, "tool")][:2] == ["write_file(blocked.txt)", ""]
+
+
+def test_a_rule_that_names_no_real_agent_stops_the_run_before_any_model_call(target_repo, tmp_path):
+    write_settings(tmp_path / "config", {"agents": {"reviwer": {"allow": ["run"]}}})
+    client = ScriptedClient(BUGFIX_TURNS)
+
+    with pytest.raises(HarnessError, match="reviwer"):
+        run_harness(target_repo, tmp_path, lambda root: BUG, client, config_dir=tmp_path / "config")
+    assert client.seen == []
