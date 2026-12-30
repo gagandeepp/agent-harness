@@ -10,17 +10,17 @@ Everything here runs without a model, so you can study it offline:
 
 ```sh
 pip install -e ".[dev]"
-pytest                      # 118 tests; each one drives the harness with a scripted fake model
+pytest                      # 270 tests; each one drives the harness with a scripted fake model
 ```
 
-`tests/conftest.py` holds the fake: `ScriptedClient` replays a list of assistant turns and
+`src/agent_harness/testing.py` holds the fake: `ScriptedClient` replays a list of assistant turns and
 records every conversation it was sent. Reading a test next to the module it covers is the
 fastest way in.
 
 | Part | Module | Tests |
 |---|---|---|
 | 1. The loop | `loop.py` | `test_harness.py`, "the loop" |
-| 2. Tools and sandbox | `tools.py`, `sandbox.py`, `mcp.py` | `test_seams.py`, `test_configuration.py` |
+| 2. Tools and sandbox | `tools.py`, `permissions.py`, `sandbox.py`, `mcp.py` | `test_seams.py`, `test_permissions.py`, `test_configuration.py` |
 | 3. Context and state | `context.py`, `state.py`, notes in `runtime.py` | `test_harness.py`, "context" and "state" |
 | 4. Verification and feedback | `verify.py`, `pipelines.py` | `test_harness.py`, "verification" |
 | 5. Observability | `events.py`, `trace.py` | `test_harness.py`, "observability" |
@@ -82,6 +82,16 @@ seven. Things to notice:
 - **Each agent gets an allowlist.** `runtime._assemble` filters the tools by the agent's
   definition, so a spec-writing agent has no shell at all.
 
+**Permissions.** The allowlist says which tools an agent has; the rules in `settings.json`
+(`permissions.py`) limit what it may do with them. `guard` wraps each tool that has a rule, so a
+refused call becomes an `error:` observation like any other. A deny rule wins over an allow rule, and
+an allow rule on `run` with a pattern never admits a compound command, or `npm test && rm -rf .`
+would pass as a test run
+(`test_an_allow_rule_never_admits_a_compound_command_or_one_it_does_not_match`). A path rule judges
+where the path leads, not how it is spelled
+(`test_a_path_rule_is_matched_on_where_the_path_leads_whatever_its_spelling`). Rules on `run` only
+compare text, so the sandbox stays the boundary.
+
 MCP (`mcp.py`) is the same idea across a process boundary: the harness asks a server what tools
 it has and exposes them as more `ToolSpec`s.
 
@@ -102,6 +112,15 @@ it has and exposes them as more `ToolSpec`s.
 - Memory and process limits, and a timeout on every command.
 
 `LocalSandbox` runs commands on your machine. It is there for tests and for trusted repos.
+
+`UserSandbox` is for a program that embeds the harness where it cannot start containers. It runs
+each command as a second, unprivileged user and kills everything that user is running afterwards,
+so nothing is left to change the checkout while the harness reads it
+(`test_user_sandbox_kills_again_while_any_process_of_the_user_is_left`). The harness's git tools
+must not follow a `.git` that user could have written, so you name the git dir, and it is refused if
+the user could change or replace it
+(`test_user_sandbox_refuses_a_git_dir_the_user_could_change_or_replace`). It isolates less than
+Docker: the README lists what it leaves open.
 
 **Try it.** `test_file_tools_refuse_paths_outside_the_checkout_and_inside_dot_git` lists the
 escapes that are blocked. Add one you think might get through.
@@ -180,8 +199,11 @@ wrong you need to see every one of them, and when it goes right you need to know
 
 **How it works here.** Everything the harness does goes through `EventLog.emit` into one
 append-only file, `events.jsonl`: each model call with its reasoning, tokens and latency; each
-tool call with arguments, result, success and duration; each compaction, stop, stage and gate;
-and the error that ended a run early. Nothing is logged anywhere else, so that file is the complete record.
+tool call with arguments, result, success and duration, preceded by a `tool_start` event so that a
+slow call shows while it runs, and with the permission rule that refused it in `denied`; each
+compaction, stop, stage and gate; and the error that ended a run early. Nothing is logged anywhere
+else, so that file is the complete record. A program that embeds the loop can pass any `EventSink`
+instead, and gets the loop's events there.
 
 `agent-harness trace <run>` (`trace.py`) reads it back as a timeline and a cost table:
 

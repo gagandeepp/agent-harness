@@ -22,6 +22,7 @@ def api(monkeypatch):
     class Api:
         def __init__(self):
             self.requests: list[dict] = []
+            self.keys: list[str] = []
             self.replies: list[tuple[list[dict], str]] = []
 
         def reply(self, *blocks, stop_reason="end_turn", usage=None, stop_details=None, lost=""):
@@ -54,6 +55,8 @@ def api(monkeypatch):
         protocol_version = "HTTP/1.1"
 
         def do_POST(self):
+            # Which header carries an API key differs between SDK versions.
+            fake.keys.append(self.headers["x-api-key"] or self.headers["authorization"].removeprefix("Bearer "))
             fake.requests.append(json.loads(self.rfile.read(int(self.headers["content-length"]))))
             events, lost = fake.replies.pop(0) if len(fake.replies) > 1 else fake.replies[0]
             self.send_response(200)
@@ -141,7 +144,7 @@ def test_the_conversation_is_cached_and_cached_tokens_still_count_as_input(api):
     response = ask()
 
     assert api.requests[0]["cache_control"] == {"type": "ephemeral"}
-    assert (response.input_tokens, response.cached_tokens) == (127, 100)
+    assert (response.input_tokens, response.cached_tokens, response.cache_write_tokens) == (127, 100, 20)
 
 
 def test_a_one_off_call_without_tools_does_not_pay_to_write_a_cache(api):
@@ -150,3 +153,22 @@ def test_a_one_off_call_without_tools_does_not_pay_to_write_a_cache(api):
     ask(tools=())
 
     assert "cache_control" not in api.requests[0]
+
+
+def test_effort_is_sent_only_for_a_client_that_was_given_one(api):
+    api.reply({"type": "text", "text": "ok"})
+
+    AnthropicClient("m", effort="high").complete("system", [Message("user", "hi")], [])
+    AnthropicClient("m").complete("system", [Message("user", "hi")], [])
+
+    assert api.requests[0]["output_config"] == {"effort": "high"}
+    assert "output_config" not in api.requests[1]
+
+
+def test_a_key_passed_in_is_used_and_the_environment_is_not_needed(api, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    api.reply({"type": "text", "text": "ok"})
+
+    AnthropicClient("m", api_key="run-key").complete("system", [Message("user", "hi")], [])
+
+    assert api.keys == ["run-key"]

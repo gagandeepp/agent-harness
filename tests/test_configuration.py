@@ -3,11 +3,13 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import BUG, BUGFIX_TURNS, DONE, ScriptedClient, call, commit, events, run_harness
+from conftest import BUG, BUGFIX_TURNS, DONE, ScriptedClient, call, commit, events, run_harness, say
 
 from agent_harness import HarnessError
-from agent_harness.definitions import McpServerDef, load_definitions
+from agent_harness.definitions import DEFAULTS, McpServerDef, load_definitions
 from agent_harness.mcp import McpServer
+from agent_harness.permissions import load_permissions
+from agent_harness.runtime import create_run, open_run
 from agent_harness.tools import ToolError
 from agent_harness.types import Message
 
@@ -49,6 +51,55 @@ def test_agent_file_with_a_misspelt_or_missing_field_is_rejected(tmp_path, front
 
     with pytest.raises(HarnessError, match=message):
         load_definitions(tmp_path / "config", tmp_path)
+
+
+def test_an_agents_effort_is_read_and_an_unknown_level_is_rejected(tmp_path):
+    write_agent(tmp_path / "config", "fix", "description: d\ntools: read_file\neffort: high")
+    assert load_definitions(tmp_path / "config", tmp_path).agents["fix"].effort == "high"
+    assert load_definitions(None, tmp_path).agents["fix"].effort == ""
+
+    write_agent(tmp_path / "config", "fix", "description: d\neffort: extreme")
+    with pytest.raises(HarnessError, match="effort"):
+        load_definitions(tmp_path / "config", tmp_path)
+
+
+def test_an_agents_effort_reaches_the_client_it_runs_on(target_repo, tmp_path):
+    config = tmp_path / "config"
+    write_agent(config, "reproduce", f"description: d\ntools: {EDITING_TOOLS}\neffort: low")
+    client, asked = ScriptedClient(BUGFIX_TURNS), []
+
+    def client_for(model, effort):
+        asked.append((model, effort))
+        return client
+
+    run_harness(target_repo, tmp_path, lambda root: BUG, None, config_dir=config, client_for=client_for)
+
+    assert ("fake:default", "low") in asked and ("fake:default", "") in asked
+
+
+def test_an_effort_on_an_agent_whose_provider_takes_none_stops_the_run_before_any_model_call(target_repo, tmp_path):
+    config = tmp_path / "config"
+    write_agent(config, "fix", f"description: d\ntools: {EDITING_TOOLS}\nmodel: openai:some-model\neffort: high")
+    client = ScriptedClient(BUGFIX_TURNS)
+
+    with pytest.raises(HarnessError, match="effort"):
+        run_harness(target_repo, tmp_path, lambda root: BUG, client, config_dir=config)
+    assert client.seen == []
+
+
+def test_an_effort_on_an_agent_that_inherits_a_model_that_takes_none_stops_the_run(target_repo, tmp_path):
+    config = tmp_path / "config"
+    write_agent(config, "fix", f"description: d\ntools: {EDITING_TOOLS}\neffort: high")
+    create_run(tmp_path / "run", str(target_repo), None, lambda root: BUG)
+    asked = []
+
+    with pytest.raises(HarnessError, match="effort"):
+        with open_run(
+            run_dir=tmp_path / "run", default_model="openai:some-model", client_for=lambda *spec: asked.append(spec),
+            use_docker=False, approve=lambda path: "", config_dir=config,
+        ):
+            pytest.fail("the run opened")
+    assert asked == []
 
 
 def test_agent_sees_only_the_tools_its_definition_lists(target_repo, tmp_path):
@@ -132,7 +183,7 @@ def test_delegate_runs_a_subagent_with_its_own_tools_and_model_and_returns_its_a
     small = ScriptedClient([call("delegate", agent="explorer", task="recurse"), Message("assistant", "calc.py line 1")])
     clients = {"fake:default": main, "fake:small": small}
 
-    run = run_harness(target_repo, tmp_path, lambda root: BUG, None, config_dir=config, client_for=clients.__getitem__)
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, None, config_dir=config, client_for=lambda model, effort: clients[model])
 
     system, tools = small.seen[0]
     assert "You find code." in system
@@ -184,3 +235,78 @@ def test_mcp_config_with_an_unset_variable_or_a_remote_url_is_rejected(tmp_path)
     (tmp_path / "mcp.json").write_text(json.dumps({"mcpServers": {"a": {"url": "https://example.com/mcp"}}}))
     with pytest.raises(HarnessError, match="Only stdio servers are supported"):
         load_definitions(tmp_path, tmp_path)
+
+
+def write_settings(config_dir: Path, permissions: dict) -> None:
+    config_dir.mkdir(parents=True, exist_ok=True)
+    (config_dir / "settings.json").write_text(json.dumps({"permissions": permissions}))
+
+
+def test_settings_come_from_the_config_folder_or_the_built_in_file_and_never_from_the_target_repo(target_repo, tmp_path):
+    (target_repo / ".agent-harness").mkdir()
+    for inside in (target_repo, target_repo / ".agent-harness"):
+        (inside / "settings.json").write_text('{"permissions": {"deny": ["read_file"]}}')
+    write_settings(tmp_path / "config", {"deny": ["run(git push *)"]})
+
+    configured = load_definitions(tmp_path / "config", target_repo).permissions
+    assert configured == load_permissions(tmp_path / "config" / "settings.json")
+    assert load_definitions(None, target_repo).permissions == load_permissions(DEFAULTS / "settings.json")
+
+
+def test_a_call_the_settings_refuse_reaches_the_agent_as_an_error_and_is_marked_in_the_log(target_repo, tmp_path):
+    write_settings(tmp_path / "config", {"agents": {"reproduce": {"deny": ["write_file(blocked.txt)"]}}})
+    client = ScriptedClient([call("write_file", path="blocked.txt", content="x"), *BUGFIX_TURNS])
+
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, client, config_dir=tmp_path / "config")
+
+    assert client.sent[1][-1].text == "error: not permitted by settings.json: write_file(blocked.txt)"
+    assert not (run.root / "blocked.txt").exists()
+    assert [event["denied"] for event in events(run, "tool")][:2] == ["write_file(blocked.txt)", ""]
+
+
+def test_a_rule_that_names_no_real_agent_stops_the_run_before_any_model_call(target_repo, tmp_path):
+    write_settings(tmp_path / "config", {"agents": {"reviwer": {"allow": ["run"]}}})
+    client = ScriptedClient(BUGFIX_TURNS)
+
+    with pytest.raises(HarnessError, match="reviwer"):
+        run_harness(target_repo, tmp_path, lambda root: BUG, client, config_dir=tmp_path / "config")
+    assert client.seen == []
+
+
+def test_rules_on_skill_delegate_and_mcp_tools_are_accepted_and_applied(target_repo, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_SERVER", FAKE_SERVER)
+    config = tmp_path / "config"
+    write_skill(config / "skills", "anti-slop", "Keep changes minimal", "No drive-by refactors.")
+    write_agent(config, "reproduce", f'description: d\ntools: {EDITING_TOOLS}, "mcp__fake__*"\nskills: "*"\nsubagents: explorer')
+    (config / "mcp.json").write_text(json.dumps(
+        {"mcpServers": {"fake": {"command": sys.executable, "args": ["${FAKE_SERVER}"]}}}
+    ))
+    write_settings(config, {"deny": ["skill", "delegate", "mcp__fake__echo"]})
+    client = ScriptedClient([
+        call("skill", name="anti-slop"),
+        call("delegate", agent="explorer", task="Where is add defined?"),
+        call("mcp__fake__echo", text="hi"),
+        *BUGFIX_TURNS,
+    ])
+
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, client, config_dir=config)
+
+    assert [event["denied"] for event in events(run, "tool")][:3] == ["skill", "delegate", "mcp__fake__echo"]
+
+
+def test_a_subagent_follows_its_own_rules_and_not_those_of_the_agent_that_called_it(target_repo, tmp_path):
+    write_settings(tmp_path / "config", {"agents": {"reproduce": {"deny": ["read_file"]}, "explorer": {"deny": ["search"]}}})
+    client = ScriptedClient([
+        call("delegate", agent="explorer", task="Where is add defined?"),
+        call("read_file", path="calc.py"), call("search", pattern="add"), say("calc.py"),  # the explorer
+        call("read_file", path="calc.py"), call("search", pattern="add"),
+        *BUGFIX_TURNS,
+    ])
+
+    run = run_harness(target_repo, tmp_path, lambda root: BUG, client, config_dir=tmp_path / "config")
+
+    refused = {(e["agent"], e["name"]): e["denied"] for e in events(run, "tool") if e["name"] in ("read_file", "search")}
+    assert refused == {
+        ("explorer", "read_file"): "", ("explorer", "search"): "search",
+        ("reproduce", "read_file"): "read_file", ("reproduce", "search"): "",
+    }

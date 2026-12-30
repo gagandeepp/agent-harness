@@ -41,7 +41,7 @@ class TrialResult:
 def evaluate(
     cases_path: Path,
     default_model: str,
-    client_for: Callable[[str], ModelClient],
+    client_for: Callable[[str, str], ModelClient],
     out_dir: Path,
     use_docker: bool,
     config_dir: Path | None = None,

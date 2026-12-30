@@ -11,7 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Commands
 
 ```sh
-uv run --extra dev pytest                      # whole suite, about 118 tests
+uv run --extra dev pytest                      # whole suite, about 270 tests
 uv run --extra dev pytest tests/test_harness.py::test_resume_continues_after_the_last_passed_stage
 uv run --extra dev pytest -k "reviewer"        # by name
 pip install -e ".[dev]"                        # alternative to uv; then run `pytest` and `agent-harness`
@@ -48,6 +48,7 @@ Run the agent, then run the stage's gate from `verify.py`. If the gate fails, st
 - **Tool errors are observations, not exceptions.** Tools raise `ToolError`; `loop._call_tool` turns failures into a result starting with `error:` for the model to read.
 - **Every agent starts with an empty conversation**, including retries and subagents. The only thing that crosses contexts is `notes.md`, written by the `remember` tool and appended to each later agent's task in `runtime.run_named_agent`.
 - **Repo config and definitions are read in `open_run`, before any agent runs**, so an agent cannot rewrite its own gates. The config is saved in `state.json` with the baseline checkpoint, and a resumed run uses that copy, not the file in the workspace. For the same reason the target repo may contribute skills (`.agent-harness/skills/`) but never agents or MCP servers.
+- **Permissions (`settings.json`) are read with the definitions, before any agent runs, and never from the target repo.**
 - **Allowlists fail loudly.** In `runtime._select`, a tool, skill or subagent name without a wildcard that matches nothing raises `HarnessError`. `open_run` assembles every agent up front so this happens before any model call.
 - **Delegation is one level deep.** `_assemble` withholds the `delegate` tool from a subagent.
 - **`events.jsonl` is the only log.** Anything the harness does goes through `EventLog.emit`; `trace.py` and the eval scorecards are built from that file alone.
@@ -55,10 +56,10 @@ Run the agent, then run the stage's gate from `verify.py`. If the gate fails, st
 
 ## Tests
 
-`tests/conftest.py` holds the fixtures to reuse:
+`src/agent_harness/testing.py` holds the fake model, and `tests/conftest.py` the fixtures to reuse:
 
 - `ScriptedClient` replays a list of assistant turns and records what it was sent (`seen`, `sent`). An `Exception` in the list is a scripted outage.
-- `call(name, **args)` and `say(text)` build those turns; `BUGFIX_TURNS` is a complete honest bug run.
+- `call(name, **args)` and `say(text)` build those turns. In `conftest.py`, `BUGFIX_TURNS` is a complete honest bug run.
 - `target_repo` is a small git repo with a buggy `add()`; `run_harness` runs a pipeline against it in shadow mode with no Docker.
 
 Tests are named as sentences describing the behaviour. `docs/HARNESS.md` refers to tests by name and states the test count, so update it when a test it cites is renamed or the count changes.

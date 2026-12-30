@@ -11,8 +11,9 @@ import time
 from dataclasses import dataclass
 
 from agent_harness.context import Context, compact
-from agent_harness.events import EventLog
+from agent_harness.events import EventSink
 from agent_harness.model import ModelClient
+from agent_harness.permissions import PermissionDenied
 from agent_harness.tools import ToolError
 from agent_harness.types import AgentResult, JsonObject, Message, ToolCall, ToolSpec
 
@@ -41,7 +42,7 @@ def run_agent(
     system: str,
     task: str,
     tools: list[ToolSpec],
-    log: EventLog,
+    log: EventSink,
     agent: str,
     model: str,
     limits: Limits = Limits(),
@@ -68,6 +69,7 @@ def run_agent(
         emit("model", {
             "model": model, "step": step, "purpose": "act", "thought": response.message.text,
             "input_tokens": response.input_tokens, "cached_tokens": response.cached_tokens,
+            "cache_write_tokens": response.cache_write_tokens,
             "output_tokens": response.output_tokens, "truncated": response.truncated,
             "duration_ms": _elapsed_ms(started),
         })
@@ -84,11 +86,12 @@ def run_agent(
         # Observe: run every action and collect what came back.
         this_step = []
         for call in calls:
+            emit("tool_start", {"step": step, "id": call.id, "name": call.name, "args": call.args})
             started = time.monotonic()
-            result, ok = _call_tool(by_name, call)
+            result, ok, denied = _call_tool(by_name, call)
             emit("tool", {
-                "step": step, "name": call.name, "args": call.args, "result": result,
-                "ok": ok, "duration_ms": _elapsed_ms(started),
+                "step": step, "id": call.id, "name": call.name, "args": call.args, "result": result,
+                "ok": ok, "denied": denied, "duration_ms": _elapsed_ms(started),
             })
             this_step.append((call.name, call.args, result))
 
@@ -113,6 +116,7 @@ def run_agent(
             emit("model", {
                 "model": model, "step": step, "purpose": "compaction", "thought": "",
                 "input_tokens": summary_call.input_tokens, "cached_tokens": summary_call.cached_tokens,
+                "cache_write_tokens": summary_call.cache_write_tokens,
                 "output_tokens": summary_call.output_tokens, "truncated": summary_call.truncated,
                 "duration_ms": 0,
             })
@@ -123,20 +127,25 @@ def run_agent(
     return finish("step_limit", "", limits.max_steps)
 
 
-def _call_tool(by_name: dict[str, ToolSpec], call: ToolCall) -> tuple[str, bool]:
-    """Run one tool call. Failures come back as text the model can read and react to."""
+def _call_tool(by_name: dict[str, ToolSpec], call: ToolCall) -> tuple[str, bool, str]:
+    """Run one tool call. Failures come back as text the model can read and react to.
+
+    Returns the text, whether the call succeeded, and the permission rule that refused it, if one did.
+    """
     tool = by_name.get(call.name)
     if tool is None:
-        return f"error: unknown tool {call.name}", False
+        return f"error: unknown tool {call.name}", False, ""
     missing = [name for name in tool.parameters.get("required", []) if name not in call.args]
     if missing:
-        return f"error: missing required argument(s): {', '.join(missing)}", False
+        return f"error: missing required argument(s): {', '.join(missing)}", False, ""
     try:
-        return tool.run(**call.args) or "(empty)", True
+        return tool.run(**call.args) or "(empty)", True, ""
+    except PermissionDenied as error:
+        return f"error: {error}", False, error.rule
     # The model can recover from these: unexpected arguments (TypeError), missing or binary
     # files, and tool-level refusals. Anything else is a harness bug and should crash.
     except (ToolError, TypeError, OSError, UnicodeDecodeError) as error:
-        return f"error: {error}", False
+        return f"error: {error}", False, ""
 
 
 def _elapsed_ms(started: float) -> int:

@@ -1,8 +1,15 @@
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Protocol
 
 from agent_harness.types import JsonObject
+
+
+class EventSink(Protocol):
+    """Anything the loop can report to as it works."""
+
+    def emit(self, kind: str, data: JsonObject) -> None: ...
 
 
 class EventLog:
