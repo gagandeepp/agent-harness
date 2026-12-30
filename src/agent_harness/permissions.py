@@ -118,11 +118,20 @@ def load_permissions(file: Path) -> Permissions:
     def rule_set(entry: dict, where: str) -> RuleSet:
         return RuleSet(rules(entry, "allow", where), rules(entry, "deny", where))
 
+    def unrepeated(pairs: list[tuple[str, object]]) -> dict:
+        entry = {}
+        for key, value in pairs:
+            if key in entry:  # only the last would be read, so the rules under the others would be lost
+                raise ValueError(f"the key {key} appears twice in one object")
+            entry[key] = value
+        return entry
+
     try:
-        document = json.loads(file.read_text(encoding="utf-8"))
+        document = json.loads(file.read_text(encoding="utf-8"), object_pairs_hook=unrepeated)
     except (OSError, ValueError) as error:
         raise HarnessError(f"{file}: {error}") from error
-    top = table(table(document, "the file").get("permissions", {}), "permissions", ("allow", "deny", "agents"))
+    document = table(document, "the file", ("permissions",))  # a misplaced "deny" would otherwise be ignored
+    top = table(document.get("permissions", {}), "permissions", ("allow", "deny", "agents"))
     agents = {}
     for agent, value in table(top.get("agents", {}), "permissions.agents").items():
         where = f"permissions.agents.{agent}"

@@ -95,6 +95,11 @@ def test_an_argument_the_agent_left_out_is_matched_as_the_tools_default(tools_fo
     ('{"permissions": {"deny": "run"}}', "settings.json"),
     ('{"permissions": {"deny": ["run(git push"]}}', r"run\(git push"),
     ('{"permissions": {"unknown": []}}', "unknown"),
+    ('{"deny": ["run"]}', "settings.json: unknown key deny in the file"),
+    ('{"permission": {"deny": ["run"]}}', "settings.json: unknown key permission in the file"),
+    ('{"permissions": {"deny": ["run"]}, "permissions": {}}', "settings.json: the key permissions appears twice"),
+    ('{"permissions": {"deny": ["run"], "deny": []}}', "settings.json: the key deny appears twice"),
+    ('{"permissions": {"agents": {"fix": {"deny": ["run"]}, "fix": {}}}}', "settings.json: the key fix appears twice"),
 ])
 def test_a_settings_file_that_cannot_be_read_as_rules_is_rejected_by_name(tmp_path, content, message):
     file = tmp_path / "settings.json"
@@ -108,6 +113,7 @@ def test_a_settings_file_that_cannot_be_read_as_rules_is_rejected_by_name(tmp_pa
     ({"agents": {"reviwer": {"allow": ["run"]}}}, "reviwer"),
     ({"deny": ["runn(git push *)"]}, "runn"),
     ({"deny": ["remember(secret*)"]}, "remember"),
+    ({"agents": {"fix": {"deny": ["runn"]}}}, "runn"),
 ])
 def test_a_rule_for_an_agent_or_tool_that_does_not_exist_or_takes_no_pattern_is_rejected(tmp_path, permissions, message):
     file = tmp_path / "settings.json"
@@ -117,9 +123,10 @@ def test_a_rule_for_an_agent_or_tool_that_does_not_exist_or_takes_no_pattern_is_
         load_permissions(file).validate(agents=["reviewer", "fix"], tools=["run", "read_file", "remember"])
 
 
-def test_a_file_without_rules_changes_nothing(tmp_path):
+@pytest.mark.parametrize("content", ["{}", '{"permissions": {}}'])
+def test_a_file_without_rules_changes_nothing(tmp_path, content):
     file = tmp_path / "settings.json"
-    file.write_text('{"permissions": {}}')
+    file.write_text(content)
     built = build_tools(tmp_path, LocalSandbox(tmp_path), tmp_path / "notes.md")
 
     assert guard(built, load_permissions(file), "fix", tmp_path) == built
@@ -137,6 +144,15 @@ def test_an_allow_rule_without_a_pattern_admits_compound_commands(tmp_path):
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
 
     assert guarded(tmp_path, {"allow": ["run"]})["run"].run(command="git diff && ls").startswith("exit code 0")
+
+
+def test_an_agents_own_rules_add_to_the_rules_for_everyone(tmp_path):
+    tools = guarded(tmp_path, {"deny": ["run(git push *)"], "agents": {"fix": {"deny": ["read_file"]}}})
+
+    for tool, args, rule in (("run", {"command": "git push"}, "run(git push *)"), ("read_file", {"path": "a"}, "read_file")):
+        with pytest.raises(PermissionDenied) as refused:
+            tools[tool].run(**args)
+        assert refused.value.rule == rule
 
 
 @pytest.mark.parametrize("args", [{}, {"command": ["git", "diff"]}])

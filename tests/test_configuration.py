@@ -9,6 +9,7 @@ from agent_harness import HarnessError
 from agent_harness.definitions import DEFAULTS, McpServerDef, load_definitions
 from agent_harness.mcp import McpServer
 from agent_harness.permissions import load_permissions
+from agent_harness.runtime import create_run, open_run
 from agent_harness.tools import ToolError
 from agent_harness.types import Message
 
@@ -84,6 +85,21 @@ def test_an_effort_on_an_agent_whose_provider_takes_none_stops_the_run_before_an
     with pytest.raises(HarnessError, match="effort"):
         run_harness(target_repo, tmp_path, lambda root: BUG, client, config_dir=config)
     assert client.seen == []
+
+
+def test_an_effort_on_an_agent_that_inherits_a_model_that_takes_none_stops_the_run(target_repo, tmp_path):
+    config = tmp_path / "config"
+    write_agent(config, "fix", f"description: d\ntools: {EDITING_TOOLS}\neffort: high")
+    create_run(tmp_path / "run", str(target_repo), None, lambda root: BUG)
+    asked = []
+
+    with pytest.raises(HarnessError, match="effort"):
+        with open_run(
+            run_dir=tmp_path / "run", default_model="openai:some-model", client_for=lambda *spec: asked.append(spec),
+            use_docker=False, approve=lambda path: "", config_dir=config,
+        ):
+            pytest.fail("the run opened")
+    assert asked == []
 
 
 def test_agent_sees_only_the_tools_its_definition_lists(target_repo, tmp_path):
@@ -294,4 +310,3 @@ def test_a_subagent_follows_its_own_rules_and_not_those_of_the_agent_that_called
         ("explorer", "read_file"): "", ("explorer", "search"): "search",
         ("reproduce", "read_file"): "read_file", ("reproduce", "search"): "",
     }
-
