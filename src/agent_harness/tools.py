@@ -77,8 +77,10 @@ def build_tools(root: Path, sandbox: Sandbox, notes: Path, git_env: Mapping[str,
         resolve(path)
         done = subprocess.run(
             ["git", "ls-files", "-co", "--exclude-standard", "--", path],
-            cwd=root, env=git_environment, capture_output=True, text=True, check=True,
+            cwd=root, env=git_environment, capture_output=True, text=True,
         )
+        if done.returncode:
+            raise ToolError(done.stderr.strip())
         return truncate(done.stdout) or "(no files)"
 
     def search(pattern: str) -> str:

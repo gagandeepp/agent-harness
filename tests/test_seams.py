@@ -9,8 +9,11 @@ from google.genai import types as genai_types
 
 from agent_harness import HarnessError, sandbox
 from agent_harness.adapters import anthropic, gemini, openai_compat
+from agent_harness.events import EventLog
+from agent_harness.loop import Limits, run_agent
 from agent_harness.model import make_client
 from agent_harness.sandbox import TIMED_OUT, DockerSandbox, LocalSandbox, UserSandbox
+from agent_harness.testing import ScriptedClient, call, say
 from agent_harness.tools import ToolError, build_tools
 from agent_harness.types import Message, ToolCall
 
@@ -228,6 +231,30 @@ def test_the_git_tools_use_the_git_dir_they_are_given_whatever_the_checkout_says
 
     assert tools["list_files"].run() == "a.py\n"
     assert tools["search"].run(pattern="needle") == "a.py:1:needle\n"
+
+
+@pytest.mark.parametrize("path", ["", ":(nonsense)x", "../repo/src"])  # the last one leaves the checkout and comes back
+def test_a_path_git_refuses_is_reported_as_a_tool_error(tmp_path, path):
+    root = tmp_path / "repo"
+    (root / "src").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    tools = {spec.name: spec for spec in build_tools(root, LocalSandbox(root), tmp_path / "notes.md")}
+
+    with pytest.raises(ToolError, match="fatal: "):
+        tools["list_files"].run(path=path)
+
+
+def test_an_agent_reads_that_git_refused_its_path_and_carries_on(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    client = ScriptedClient([call("list_files", path=""), say("finished")])
+    tools = build_tools(root, LocalSandbox(root), tmp_path / "notes.md")
+
+    result = run_agent(client, "system", "the task", tools, EventLog(tmp_path / "events.jsonl"), "a", "m", Limits())
+
+    assert (result.answer, result.stop_reason) == ("finished", "answered")
+    assert client.sent[1][-1].text.startswith("error: fatal: ")
 
 
 @pytest.fixture
