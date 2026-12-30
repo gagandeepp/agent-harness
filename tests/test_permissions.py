@@ -1,0 +1,163 @@
+import json
+import subprocess
+
+import pytest
+
+from agent_harness import HarnessError
+from agent_harness.permissions import PermissionDenied, guard, load_permissions
+from agent_harness.sandbox import LocalSandbox
+from agent_harness.tools import ToolError, build_tools
+
+SETTINGS = {"permissions": {
+    "deny": ["write_file(.github/*)", "run(git push *)"],
+    "agents": {"reviewer": {"allow": ["run(git diff *)", "run(git log *)", "list_files(src/*)"]}},
+}}
+
+
+@pytest.fixture
+def tools_for(tmp_path):
+    """`tools_for(agent)`: the built-in tools on a small repo, guarded by SETTINGS for that agent."""
+    root = tmp_path / "repo"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "a.py").write_text("x = 1\n")
+    for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "initial"]):
+        subprocess.run(["git", *args], cwd=root, check=True)
+    file = tmp_path / "settings.json"
+    file.write_text(json.dumps(SETTINGS))
+    permissions = load_permissions(file)
+
+    def tools_for(agent):
+        built = build_tools(root, LocalSandbox(root), tmp_path / "notes.md")
+        return {tool.name: tool for tool in guard(built, permissions, agent, root)}
+
+    return tools_for
+
+
+@pytest.mark.parametrize("command", ["git diff", "git diff HEAD -- src/a.py", "  git log --oneline  "])
+def test_an_allow_rule_admits_a_simple_command_that_matches_it(tools_for, command):
+    assert tools_for("reviewer")["run"].run(command=command).startswith("exit code 0")
+
+
+@pytest.mark.parametrize("command", [
+    "ls", "git diffx", "git diff; rm -rf .", "git diff && ls", "git diff | sh", "git diff & ls", "git diff $(id)",
+    "git diff `id`", "git diff > out.txt", "git diff < in.txt", "git diff\nls", "git diff \\\nls", "git diff {a,b}",
+    "FOO=1 git diff",
+])
+def test_an_allow_rule_never_admits_a_compound_command_or_one_it_does_not_match(tools_for, command):
+    with pytest.raises(PermissionDenied) as refused:
+        tools_for("reviewer")["run"].run(command=command)
+
+    assert refused.value.rule == "run: not in the allow list"
+    assert str(refused.value) == "not permitted by settings.json: run: not in the allow list"
+
+
+def test_a_tool_that_no_allow_rule_names_is_not_restricted(tools_for):
+    assert tools_for("reviewer")["read_file"].run(path="src/a.py") == "x = 1\n"
+    assert tools_for("fix")["run"].run(command="ls src").startswith("exit code 0")
+
+
+@pytest.mark.parametrize("command", ["git push", "git push origin main", "cd src && git push origin main", "ls; git push"])
+def test_a_deny_rule_is_tried_on_each_part_of_a_compound_command(tools_for, command):
+    with pytest.raises(PermissionDenied) as refused:
+        tools_for("fix")["run"].run(command=command)
+
+    assert refused.value.rule == "run(git push *)"
+
+
+def test_a_deny_rule_does_not_catch_a_command_that_only_starts_the_same(tools_for):
+    assert tools_for("fix")["run"].run(command="git pushd").startswith("exit code")
+
+
+@pytest.mark.parametrize("path", [".github/workflows/ci.yml", "./.github/x", "src/../.github/x", ".GitHub/x", ".github"])
+def test_a_path_rule_is_matched_on_where_the_path_leads_whatever_its_spelling(tools_for, path):
+    with pytest.raises(PermissionDenied) as refused:
+        tools_for("fix")["write_file"].run(path=path, content="x")
+
+    assert refused.value.rule == "write_file(.github/*)"
+
+
+def test_a_path_rule_leaves_other_paths_and_paths_outside_the_checkout_to_the_tool(tools_for):
+    assert tools_for("fix")["write_file"].run(path="github/x", content="x") == "wrote github/x"
+    with pytest.raises(ToolError, match="outside the repository") as refused:
+        tools_for("fix")["write_file"].run(path="../x", content="x")
+    assert not isinstance(refused.value, PermissionDenied)
+
+
+def test_an_argument_the_agent_left_out_is_matched_as_the_tools_default(tools_for):
+    with pytest.raises(PermissionDenied):
+        tools_for("reviewer")["list_files"].run()  # the checkout root is not under src/
+    assert tools_for("reviewer")["list_files"].run(path="src") == "src/a.py\n"
+
+
+@pytest.mark.parametrize("content, message", [
+    ("not json", "settings.json"),
+    ('{"permissions": {"deny": "run"}}', "settings.json"),
+    ('{"permissions": {"deny": ["run(git push"]}}', r"run\(git push"),
+    ('{"permissions": {"unknown": []}}', "unknown"),
+])
+def test_a_settings_file_that_cannot_be_read_as_rules_is_rejected_by_name(tmp_path, content, message):
+    file = tmp_path / "settings.json"
+    file.write_text(content)
+
+    with pytest.raises(HarnessError, match=message):
+        load_permissions(file)
+
+
+@pytest.mark.parametrize("permissions, message", [
+    ({"agents": {"reviwer": {"allow": ["run"]}}}, "reviwer"),
+    ({"deny": ["runn(git push *)"]}, "runn"),
+    ({"deny": ["remember(secret*)"]}, "remember"),
+])
+def test_a_rule_for_an_agent_or_tool_that_does_not_exist_or_takes_no_pattern_is_rejected(tmp_path, permissions, message):
+    file = tmp_path / "settings.json"
+    file.write_text(json.dumps({"permissions": permissions}))
+
+    with pytest.raises(HarnessError, match=message):
+        load_permissions(file).validate(agents=["reviewer", "fix"], tools=["run", "read_file", "remember"])
+
+
+def test_a_file_without_rules_changes_nothing(tmp_path):
+    file = tmp_path / "settings.json"
+    file.write_text('{"permissions": {}}')
+    built = build_tools(tmp_path, LocalSandbox(tmp_path), tmp_path / "notes.md")
+
+    assert guard(built, load_permissions(file), "fix", tmp_path) == built
+
+
+def guarded(tmp_path, permissions):
+    """The built-in tools on `tmp_path`, guarded for the agent `fix` by these rules."""
+    file = tmp_path / "settings.json"
+    file.write_text(json.dumps({"permissions": permissions}))
+    built = build_tools(tmp_path, LocalSandbox(tmp_path), tmp_path / "notes.md")
+    return {tool.name: tool for tool in guard(built, load_permissions(file), "fix", tmp_path)}
+
+
+def test_an_allow_rule_without_a_pattern_admits_compound_commands(tmp_path):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+
+    assert guarded(tmp_path, {"allow": ["run"]})["run"].run(command="git diff && ls").startswith("exit code 0")
+
+
+@pytest.mark.parametrize("args", [{}, {"command": ["git", "diff"]}])
+def test_a_call_whose_command_cannot_be_judged_is_refused(tmp_path, args):
+    with pytest.raises(PermissionDenied, match="command must be a string"):
+        guarded(tmp_path, {"deny": ["run(git push *)"]})["run"].run(**args)
+
+
+def test_git_pathspec_magic_cannot_get_around_a_rule_for_list_files(tmp_path):
+    with pytest.raises(PermissionDenied, match="cannot be judged"):
+        guarded(tmp_path, {"allow": ["list_files(src/*)"]})["list_files"].run(path=":(exclude)/../src/x")
+
+
+def test_space_around_a_path_is_not_ignored_by_an_allow_rule_nor_a_way_past_a_deny_rule(tmp_path):
+    tools = guarded(tmp_path, {"allow": ["write_file(src/*)"], "deny": ["write_file(src/secret)"]})
+
+    for path in (" src/x", "src/secret "):
+        with pytest.raises(PermissionDenied):
+            tools["write_file"].run(path=path, content="x")
+
+
+def test_a_pattern_for_a_tool_without_a_subject_is_rejected_even_if_nothing_validated_it(tmp_path):
+    with pytest.raises(HarnessError, match="remember"):
+        guarded(tmp_path, {"deny": ["remember(secret*)"]})
+
