@@ -146,7 +146,7 @@ def test_a_call_whose_command_cannot_be_judged_is_refused(tmp_path, args):
 
 
 def test_git_pathspec_magic_cannot_get_around_a_rule_for_list_files(tmp_path):
-    with pytest.raises(PermissionDenied, match="cannot be judged"):
+    with pytest.raises(PermissionDenied, match="give a plain path"):
         guarded(tmp_path, {"allow": ["list_files(src/*)"]})["list_files"].run(path=":(exclude)/../src/x")
 
 
@@ -163,12 +163,11 @@ def test_a_pattern_for_a_tool_without_a_subject_is_rejected_even_if_nothing_vali
         guarded(tmp_path, {"deny": ["remember(secret*)"]})
 
 
-
 @pytest.mark.parametrize("rule", [
     "write_file(.github/)", "write_file(/etc/*)", "write_file(./x/*)", "write_file(a/../b)", "write_file(a//b)",
-    "write_file( src/*)",
+    "write_file( src/*)", "run(git push * )", "run( git push *)", "search(password )",
 ])
-def test_a_path_pattern_that_can_never_match_is_rejected(tmp_path, rule):
+def test_a_pattern_that_can_never_match_is_rejected(tmp_path, rule):
     with pytest.raises(HarnessError, match=re.escape(rule)):
         guarded(tmp_path, {"deny": [rule]})
 
@@ -193,3 +192,42 @@ def test_only_a_star_is_a_wildcard_in_a_command_pattern(tmp_path, pattern, other
     with pytest.raises(PermissionDenied):
         run(command=pattern)
     assert run(command=other).startswith("exit code 0")
+
+
+@pytest.fixture
+def linked_repo(tmp_path):
+    """A repo with folders whose names git could read as a pattern, and a link into a subfolder."""
+    for folder in ("src/sub", "app/[id]", "app/i", "app/d", "secrets"):
+        (tmp_path / folder).mkdir(parents=True)
+        (tmp_path / folder / "f").write_text("x\n")
+    (tmp_path / "link").symlink_to("src/sub")
+    for args in (["init", "-q"], ["add", "-A"]):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True)
+    return tmp_path
+
+
+@pytest.mark.parametrize("permissions, path", [
+    ({"allow": ["list_files(src/*)"]}, "link/.."),
+    ({"allow": ["list_files(app/[id]/*)"]}, "app/[id]/*"),
+    ({"deny": ["list_files(secrets/*)"]}, "sec*"),
+    ({"deny": ["list_files(secrets/*)"]}, "secret?"),
+    ({"deny": ["list_files(secrets/*)"]}, "[s]ecrets"),
+    ({"deny": ["list_files(secrets/*)"]}, "s\\ecrets"),
+])
+def test_a_list_files_path_that_git_would_read_differently_from_the_rules_is_refused(linked_repo, permissions, path):
+    with pytest.raises(PermissionDenied, match="give a plain path"):
+        guarded(linked_repo, permissions)["list_files"].run(path=path)
+
+
+def test_ordinary_spellings_of_a_path_are_still_judged_by_where_they_lead(linked_repo):
+    list_files = guarded(linked_repo, {"allow": ["list_files(src/*)", "list_files(.)"]})["list_files"].run
+
+    for path in ("src", "src/", "./src", "src/../src", str(linked_repo / "src")):
+        assert list_files(path=path) == "src/sub/f\n"
+    assert "src/sub/f\n" in list_files()
+    with pytest.raises(ToolError, match="outside the repository"):
+        list_files(path="..")
+
+
+def test_an_agent_with_no_rule_for_list_files_can_still_pass_a_glob(linked_repo):
+    assert guarded(linked_repo, {"deny": ["write_file(src/*)"]})["list_files"].run(path="sec*") == "secrets/f\n"

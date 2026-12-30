@@ -2,6 +2,7 @@
 
 import dataclasses
 import json
+import os
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ RULE = re.compile(r"([^()\s*?]+)(?:\((.+)\))?", re.DOTALL)
 # What lets one command line run a second command, expand into something else or redirect.
 NOT_SIMPLE = frozenset(";&|<>$`(){}[]\\\n")
 SEPARATORS = re.compile(r"[;&|\n]")
+UNPLAIN_PATH = "list_files: give a plain path, without wildcards or links, so that the rules can judge it"
 
 
 class PermissionDenied(ToolError):
@@ -67,13 +69,17 @@ def _check_pattern(file: Path, rule: Rule) -> None:
         raise HarnessError(f"{file}: {rule.text}: {rule.tool} takes no pattern")
 
 
-def _check_path_pattern(file: Path, rule: Rule) -> None:
-    """Reject a path pattern spelled unlike any subject: such a deny rule would silently do nothing."""
+def _check_spelling(file: Path, rule: Rule) -> None:
+    """Reject a pattern spelled unlike any subject: such a deny rule would silently do nothing."""
     pattern = rule.pattern
-    if pattern is None or SUBJECTS.get(rule.tool) != "path" or pattern == ".":
+    if pattern is None:
+        return
+    if pattern != pattern.strip():
+        raise HarnessError(f"{file}: {rule.text}: write the pattern without spaces around it")
+    if SUBJECTS.get(rule.tool) != "path" or pattern == ".":
         return
     # A leading or trailing slash and a doubled one all leave an empty part.
-    if pattern != pattern.strip() or any(part in ("", ".", "..") for part in pattern.split("/")):
+    if any(part in ("", ".", "..") for part in pattern.split("/")):
         raise HarnessError(
             f"{file}: {rule.text}: write a path relative to the repository, such as src/* or src/a.py"
         )
@@ -98,7 +104,7 @@ def load_permissions(file: Path) -> Permissions:
             if not match:
                 raise HarnessError(f"{file}: {text} is not a rule; write `tool` or `tool(pattern)`")
             rule = Rule(text, match[1], match[2])
-            _check_path_pattern(file, rule)
+            _check_spelling(file, rule)
             parsed.append(rule)
         return tuple(parsed)
 
@@ -138,10 +144,14 @@ def _subjects(tool: str, args: Mapping[str, object], root: Path) -> tuple[str, l
     name = SUBJECTS[tool]
     value = args.get(name, "." if name == "path" else None)
     if name == "path":
-        # git reads a leading colon as pathspec magic, so the path is not where list_files would look.
-        if tool == "list_files" and isinstance(value, str) and value.startswith(":"):
-            raise PermissionDenied(f"{tool}: a path starting with ':' cannot be judged")
-        path = confine(root, value).relative_to(root.resolve()).as_posix().lower()
+        # list_files hands the path to git, which reads a leading colon as magic and these characters as a pattern.
+        if tool == "list_files" and isinstance(value, str) and (value.startswith(":") or set("*?[\\") & set(value)):
+            raise PermissionDenied(UNPLAIN_PATH)
+        target, top = confine(root, value), root.resolve()
+        # git also resolves `..` as text, without following links as `confine` does.
+        if tool == "list_files" and os.path.normpath(os.path.join(top, value)) != str(target):
+            raise PermissionDenied(UNPLAIN_PATH)
+        path = target.relative_to(top).as_posix().lower()
         # The tool does not strip a path, so " src/x" is not under src/. Denying tries both spellings.
         return path, [path, path.strip()], name
     if not isinstance(value, str):
