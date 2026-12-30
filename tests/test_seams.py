@@ -238,8 +238,8 @@ def other_user(tmp_path, monkeypatch):
     handed: as the person running the tests, that would kill every process they own.
     Switches: a `denied` file makes sudo refuse, a `writable` file makes its stand-in for find report the path
     it was asked about, and a `broken` file makes find fail. A number in the `busy` file is how many more times
-    ps lists a live thread of the user, a `zombie` file makes it list a dead one as well, and a `blind` file makes
-    it fail. The stand-in for find fails unless it is started in `/`.
+    ps lists a live thread of the user, a `zombie` file makes it list a dead one as well (and, unless asked for
+    threads with `-L`, only that one), and a `blind` file makes it fail. The stand-in for find fails unless it is started in `/`.
     """
     bin_dir, calls, busy = tmp_path / "bin", tmp_path / "calls", tmp_path / "busy"
     bin_dir.mkdir()
@@ -256,7 +256,8 @@ def other_user(tmp_path, monkeypatch):
     )
     (bin_dir / "ps").write_text(
         f'#!/bin/sh\nif [ -e {tmp_path}/blind ]; then echo "ps: boom" >&2; exit 1; fi\n'
-        f'found=1\nif [ -e {tmp_path}/zombie ]; then echo Z; found=0; fi\n'
+        f'found=1\nif [ -e {tmp_path}/zombie ]; then echo Z; found=0\n'
+        '  case " $* " in *" -L "*) ;; *) exit 0 ;; esac\nfi\n'
         f'left=$(cat {busy} 2>/dev/null || echo 0)\n'
         f'if [ "$left" -gt 0 ]; then echo $((left - 1)) > {busy}; echo S; found=0; fi\n'
         'exit $found\n'
