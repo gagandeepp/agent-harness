@@ -10,7 +10,7 @@ Everything here runs without a model, so you can study it offline:
 
 ```sh
 pip install -e ".[dev]"
-pytest                      # 237 tests; each one drives the harness with a scripted fake model
+pytest                      # 270 tests; each one drives the harness with a scripted fake model
 ```
 
 `src/agent_harness/testing.py` holds the fake: `ScriptedClient` replays a list of assistant turns and

@@ -181,11 +181,14 @@ matched against the command of `run`, the pattern of `search`, and the path of `
 `write_file`, `edit_file` and `list_files`. Other tools take no pattern.
 
 - `*` is the only wildcard. A path is written relative to the repository (`src/*`, which also covers
-  `src`). Paths are compared without regard to case. `run(git push *)` also covers `git push`.
+  `src`). The pattern `.` on its own means the repository root. Paths are compared without regard to
+  case. `run(git push *)` also covers `git push`.
 - A run does not start if a rule names an agent or tool that does not exist, puts a pattern on a tool
   that takes none or puts spaces around one, writes a path pattern with a leading or trailing `/`, a
   doubled `/` or a `.` or `..` part, or allows a compound command on `run`. Other rules that can never
   match are not detected.
+- It also does not start if `settings.json` has a top-level key other than `permissions`, an unknown
+  key further in, or a key that appears twice in one object.
 - The top-level rules apply to every agent, and those under `agents` are added for that one. A call
   that a deny rule matches is refused, whatever allows it. Once an agent has an allow rule for a
   tool, only the calls its allow rules admit get through; without one, only deny rules limit it.
@@ -282,6 +285,20 @@ It does less than the Docker sandbox:
 
   The user must be able to read the git dir and the folders above it: the check works by looking as
   that user, and it refuses when it cannot look.
+- The user must not be able to replace the checkout's folder either, by renaming it or a folder
+  above it: the file tools would follow a link put in its place. The same rules about the folders
+  above apply, and the user must not own the checkout where it can write the sticky folder that
+  holds it. It may otherwise write and own the checkout. The constructor refuses a checkout it could
+  move.
+- The file tools write as the program's user and `run` writes as the second user, so each must be
+  able to change the other's files in the checkout. Put both in a shared group, make the checkout's
+  folders setgid to it, and use umask 002 on both sides. `sudo` sets the umask of what it runs, at
+  least 022 unless told otherwise, so the sudo rule's side needs
+  `Defaults>the-user umask=0002, umask_override`. None of this may make the git dir writable by
+  the user, or the constructor refuses it: keep the git dir out of the shared group.
+- The machine should have `fs.protected_hardlinks=1`, the default on common distributions. Without
+  it the user could link a file of the program's user into the checkout and have a file tool change
+  it.
 - That check covers the git dir itself, not places its files point to. A git dir that borrows
   objects (`objects/info/alternates`), or whose config includes other files or names a hooks folder,
   must point only at places the user cannot write.
@@ -299,9 +316,11 @@ may import, all under `agent_harness`:
 | Name | What it is |
 |---|---|
 | `loop.run_agent`, `loop.Limits` | One agent on one task, and its bounds |
+| `model.ModelClient` | The protocol that a client of your own, or a wrapper around one, follows |
 | `tools.build_tools`, `tools.ToolError` | The built-in tools, and the failure a tool reports to the model |
 | `sandbox.LocalSandbox`, `sandbox.DockerSandbox`, `sandbox.UserSandbox` | Where commands run |
 | `permissions.load_permissions`, `permissions.guard`, `permissions.PermissionDenied` | Rules from a `settings.json`, applied to a tool list |
+| `permissions.Permissions` | The loaded rules, as `load_permissions` returns them |
 | `pipelines.MAX_ATTEMPTS` | How many attempts the pipelines give a stage |
 | `adapters.anthropic.AnthropicClient` | A client that also takes an `api_key` and an `effort` |
 | `events.EventSink`, `events.EventLog` | What the loop reports to, and the one that writes a file |
@@ -340,19 +359,39 @@ with tempfile.TemporaryDirectory() as folder:
         call("run", command="cat hello.txt"),
         say("done"),
     ])
-    tools = build_tools(root, LocalSandbox(root), notes=Path(folder, "notes.md"))
-    result = run_agent(client, "You are a coding agent.", "Write hello.txt.", tools, PrintSink(),
-                       agent="demo", model="scripted")
-    print(result.stop_reason, result.answer)
+    sandbox = LocalSandbox(root)
+    try:
+        sandbox.setup(None)
+        tools = build_tools(root, sandbox, notes=Path(folder, "notes.md"))
+        result = run_agent(client, "You are a coding agent.", "Write hello.txt.", tools, PrintSink(),
+                           agent="demo", model="scripted")
+        print(result.stop_reason, result.answer)
+    finally:
+        sandbox.close()
 ```
 
 Around that:
 
-- Call the sandbox's `setup` (with a command or `None`) before the agent runs and `close` after it.
-  `DockerSandbox` disconnects the network in `setup`.
+- Call the sandbox's `setup` (with a command or `None`) before the agent runs and `close` after it,
+  even when the run fails. `DockerSandbox` disconnects the network in `setup`.
+- The `list_files` and `search` tools ask git, so they need the folder to be a git checkout.
+- `build_tools` takes a `git_env` argument: variables, such as `GIT_DIR` for a git dir kept outside
+  the checkout, that the git tools run with on top of the sandbox's own.
 - To apply rules, pass the list through `guard(tools, load_permissions(file), agent, root)` before
   `run_agent`. `guard` does not notice a rule for a tool or agent that does not exist; call the loaded
   permissions' `validate(agents, tools)`, with their names, for that.
+
+`run_agent` reports these events to the sink. Every one has `agent` in its `data`:
+
+| Kind | When | Fields besides `agent` |
+|---|---|---|
+| `model` | After each model call | `model`, `step`, `purpose` (`act` or `compaction`), `thought`, `input_tokens`, `cached_tokens`, `cache_write_tokens`, `output_tokens`, `truncated`, `duration_ms`. For `compaction`, `thought` is empty and `duration_ms` is 0 |
+| `tool_start` | Before a tool call | `step`, `id`, `name`, `args` |
+| `tool` | After it | `step`, `id`, `name`, `args`, `result`, `ok`, `denied` (empty unless a permission rule refused the call), `duration_ms` |
+| `compaction` | After the conversation was shrunk | `step`, `tier` (`cleared` or `summarised`), `input_tokens` |
+| `agent_end` | Once, when the agent stops | `stop_reason` (`answered`, `step_limit`, `token_budget` or `stuck`), `steps`, `tokens` |
+
+A run that ends in an exception, from the model client or a `HarnessError`, emits no `agent_end`.
 
 ## Evals
 
